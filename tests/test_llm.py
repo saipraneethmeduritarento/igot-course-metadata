@@ -9,10 +9,15 @@ from google.genai import errors
 from pydantic import BaseModel
 
 from src import llm as llm_module
-from src.config import RetryPolicy
-from src.llm import GeminiProvider, InvalidResponseError, LLMClient, QuotaExhaustedError
-from src.prompts import RESOURCE_METADATA_SYSTEM_PROMPT
+from src.config import RESOURCE_PROMPT_VERSION, RetryPolicy
+from src.llm import GeminiProvider, InvalidResponseError, LazyProvider, LLMClient, QuotaExhaustedError
+from src.prompt_versions import KINDS, RESOURCE_SYSTEM_PROMPT, prompts_for, system_prompt
 from src.resource_metadata.schema import ResourceMetadata
+
+# The resource prompts the code uses (the version named in src/config.py), one per kind.
+RESOURCE_SYSTEM_PROMPTS = [
+    system_prompt(prompts_for(RESOURCE_PROMPT_VERSION), RESOURCE_SYSTEM_PROMPT, kind) for kind in KINDS
+]
 
 
 class Answer(BaseModel):
@@ -64,14 +69,68 @@ def test_agenerate_many_keeps_order_and_returns_failures(client):
     assert results[2] == Answer(value=3)
 
 
-def test_system_prompt_has_the_three_reference_data_placeholders():
-    placeholders = set(re.findall(r"\{\{(\w+)\}\}", RESOURCE_METADATA_SYSTEM_PROMPT))
+@pytest.mark.parametrize("prompt", RESOURCE_SYSTEM_PROMPTS, ids=KINDS)
+def test_system_prompt_has_the_three_reference_data_placeholders(prompt):
+    placeholders = set(re.findall(r"\{\{(\w+)\}\}", prompt))
     assert placeholders == {"KCM_CATALOGUE", "SGOS_TREE", "DESIGNATION_LIST"}
 
 
-def test_prompt_example_output_matches_resource_metadata_schema():
-    example = re.search(r"```json\n(.*?)\n```", RESOURCE_METADATA_SYSTEM_PROMPT, re.S).group(1)
+@pytest.mark.parametrize("prompt", RESOURCE_SYSTEM_PROMPTS, ids=KINDS)
+def test_prompt_example_output_matches_resource_metadata_schema(prompt):
+    example = re.search(r"```json\n(.*?)\n```", prompt, re.S).group(1)
     ResourceMetadata.model_validate_json(example)
+
+
+# --- Several providers: one per kind of system prompt --------------------------------------------
+
+
+class NamedProvider:
+    """Answers {"value": n}, the number it was made with, whatever the message."""
+
+    def __init__(self, value):
+        self.value = value
+        self.calls = 0
+
+    def generate(self, user_message, json_schema):
+        self.calls += 1
+        return json.dumps({"value": self.value})
+
+    async def agenerate(self, user_message, json_schema):
+        return self.generate(user_message, json_schema)
+
+
+def test_a_call_can_name_its_own_provider():
+    default, other = NamedProvider(1), NamedProvider(2)
+    client = LLMClient(default, retry=NO_WAIT)
+    assert client.generate("x", Answer) == Answer(value=1)
+    assert client.generate("x", Answer, other) == Answer(value=2)
+    assert asyncio.run(client.agenerate("x", Answer, other)) == Answer(value=2)
+    assert (default.calls, other.calls) == (1, 2)
+
+
+def test_a_lazy_provider_is_built_on_its_first_call_and_only_once():
+    built = []
+
+    def build():
+        built.append(1)
+        return NamedProvider(7)
+
+    lazy = LazyProvider(build)
+    assert not lazy.built and not built  # nothing built (no cache created) before a call
+    client = LLMClient(lazy, retry=NO_WAIT)
+
+    async def many():
+        return await asyncio.gather(*(client.agenerate("x", Answer) for _ in range(5)))
+
+    assert asyncio.run(many()) == [Answer(value=7)] * 5
+    assert client.generate("x", Answer) == Answer(value=7)
+    assert lazy.built and built == [1]
+
+
+def test_an_unused_lazy_provider_is_never_built():
+    LLMClient(NamedProvider(1), retry=NO_WAIT).generate("x", Answer, None)
+    lazy = LazyProvider(lambda: pytest.fail("must not be built"))
+    assert not lazy.built
 
 
 # --- GeminiProvider: an expired prompt cache is replaced and the call is tried again -------------

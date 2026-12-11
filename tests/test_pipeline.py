@@ -10,7 +10,7 @@ from src.runner import RunSummary
 
 # course -> its resources, as the CSV lists them
 COURSES = {"c1": ["r1", "r2"], "c2": ["r3"], "c3": ["r_no_transcript"]}
-# resources resource_transcripts has a video/mp4 transcript for
+# resources resource_transcripts has a transcript, or readable PDF text, for
 TRANSCRIBED = {"r1", "r2", "r3"}
 
 
@@ -35,7 +35,8 @@ def fake(monkeypatch):
         lambda conn, ids: {rid: f"prompt {rid}" for rid in ids},
     )
 
-    async def process_resource(conn, llm, resource_id, prompt, run, names):
+    async def process_resource(conn, llm, providers, resource_id, prompt, run, names):
+        assert providers is RESOURCE_PROVIDERS
         await asyncio.sleep(0)
         if resource_id in state["quota"]:
             raise QuotaExhaustedError("quota")
@@ -43,8 +44,8 @@ def fake(monkeypatch):
             raise RuntimeError("model error")
         state["events"].append(("resource", resource_id))
 
-    def prepare_course(conn, course_id, run, mime_type=None, resource_ids=None):
-        assert mime_type == "video/mp4"
+    def prepare_course(conn, course_id, run, mime_types=None, resource_ids=None):
+        assert mime_types == ("video/mp4", "application/pdf")
         state["rolled_up_from"][course_id] = resource_ids
         if course_id in state["unprepared"]:
             raise CourseSkippedError("no course structure")
@@ -59,9 +60,22 @@ def fake(monkeypatch):
     return state
 
 
+# The providers of each kind the pipeline hands to every resource call.
+RESOURCE_PROVIDERS = {"video": "resource video provider", "pdf": "resource pdf provider"}
+
+
 def make_pipeline(redo_done=False, concurrency=4):
     return Pipeline(
-        None, None, None, {}, {}, frozenset(), COURSES, concurrency=concurrency, redo_done=redo_done
+        None,
+        None,
+        None,
+        {},
+        {},
+        frozenset(),
+        COURSES,
+        concurrency=concurrency,
+        redo_done=redo_done,
+        resource_providers=RESOURCE_PROVIDERS,
     )
 
 
@@ -146,7 +160,7 @@ def test_parallel_courses_all_finish(fake):
 # --- the CSV and the command line --------------------------------------------------------------
 
 
-def test_csv_gives_each_courses_video_mp4_resources_in_file_order(tmp_path):
+def test_csv_gives_each_courses_video_and_pdf_resources_in_file_order(tmp_path):
     path = tmp_path / "courses.csv"
     path.write_text(
         "content_id,content_name,resource_id,resource_name,resource_type,mime_type,content_status\n"
@@ -154,9 +168,12 @@ def test_csv_gives_each_courses_video_mp4_resources_in_file_order(tmp_path):
         "c1,One,r2,R2,Learning Resource,Video MP4,Live\n"
         "c1,One,r1,R1,Learning Resource,video/mp4,Live\n"
         "c1,One,r_pdf,PDF,Learning Resource,PDF,Live\n"
+        "c1,One,r_pdf2,PDF2,Learning Resource,application/pdf,Live\n"
+        "c1,One,r_quiz,Quiz,Learning Resource,application/vnd.sunbird.questionset,Live\n"
         "c1,One,r2,R2,Learning Resource,Video MP4,Live\n"
     )
-    assert read_course_resources(path) == {"c2": ["r3"], "c1": ["r2", "r1"]}
+    # PDFs are kept (by label or by mime type); other types (here a question set) are left out.
+    assert read_course_resources(path) == {"c2": ["r3"], "c1": ["r2", "r1", "r_pdf", "r_pdf2"]}
 
 
 def test_a_course_id_column_works_like_content_id(tmp_path):
@@ -199,12 +216,16 @@ class QueryLog:
         return [("r2",), ("r1",)]
 
 
-def test_only_listed_video_mp4_resources_with_a_transcript_are_selected():
+def test_only_listed_video_and_pdf_resources_with_an_input_are_selected():
     connection = QueryLog()
     found = pipeline_module.find_transcribed_resource_ids(connection, ["r1", "r2", "r9"])
     assert found == ["r1", "r2"]  # CSV order
     assert connection.params == (["r1", "r2", "r9"],)
     assert "'video/mp4'" in connection.query
+    assert "'application/pdf'" in connection.query
+    # a resource needs a transcript or readable PDF text (the same test as the resource extraction)
+    assert "pdf_readability" in connection.query and "'good'" in connection.query and "'poor'" in connection.query
+    assert "'unreadable'" not in connection.query
 
 
 def test_resources_are_found_whatever_course_resource_transcripts_files_them_under():

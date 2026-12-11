@@ -34,7 +34,7 @@ import json
 import logging
 import sys
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -52,6 +52,10 @@ from src.config import (
     COURSE_MIN_SHARE,
     COURSE_PROMPT_VERSION,
     COURSE_RATIONALE_SOURCES,
+    PDF_CHARS_PER_WORD,
+    PDF_MAX_SECONDS,
+    PDF_MIN_SECONDS,
+    PDF_READING_WORDS_PER_MINUTE,
     RESOURCE_PROMPT_VERSION,
     load_db_dsn,
     load_llm_settings,
@@ -69,6 +73,7 @@ from src.course_metadata.schema import (
 )
 from src.llm import GeminiProvider, LLMClient
 from src.prompt_versions import prompts_for
+from src.resource_metadata.extraction import HAS_INPUT_SQL
 from src.resource_metadata.extraction import METADATA_COLUMNS as RESOURCE_COLUMNS
 from src.resource_metadata.extraction import METADATA_TABLE as RESOURCE_METADATA_TABLE
 from src.resource_metadata.extraction import TEXT_COLUMNS
@@ -150,10 +155,9 @@ ONLINE_FRACTION_OF_MODE = {"Online": 1.0, "Offline": 0.0, "Hybrid": 0.5}
 
 # --- SQL --------------------------------------------------------------------------------------
 
-# A resource without any transcript never gets metadata, so it must not hold its course back.
-HAS_TRANSCRIPT_SQL = sql.SQL(
-    "(COALESCE(TRIM(t.video_transcript), '') <> '' OR COALESCE(TRIM(t.audio_transcript), '') <> '')"
-)
+# A resource without any input (no transcript and no readable PDF text) never gets metadata, so it
+# must not hold its course back. HAS_INPUT_SQL (src/resource_metadata/extraction.py) is the same
+# test the resource extraction uses to choose the resources it processes.
 
 # The metadata row of each resource from one model and resource prompt version (two parameters,
 # see resource_metadata_join_parameters). In the ON clause, so a resource without such a row
@@ -230,17 +234,17 @@ def resource_metadata_join_parameters(run_info: RunInfo) -> tuple[str, str]:
 
 def find_pending_course_ids(connection: Connection, run_info: RunInfo) -> list[str]:
     """Courses with no roll-up yet from this run (`run_info`) whose resources (those with a
-    transcript) all have metadata from this model and resource prompt version."""
+    transcript or readable PDF text) all have metadata from this model and resource prompt version."""
     query = sql.SQL(
         "SELECT t.course_id FROM public.resource_transcripts t {join_metadata} "
-        "WHERE t.course_id IS NOT NULL AND {has_transcript} "
+        "WHERE t.course_id IS NOT NULL AND {has_input} "
         "AND t.course_id NOT IN (SELECT course_id FROM public.{rollup_table} "
         "WHERE model_used = %s AND prompt_version = %s AND resource_prompt_version = %s) "
         "GROUP BY t.course_id HAVING bool_and(m.description IS NOT NULL) ORDER BY t.course_id"
     ).format(
         join_metadata=RESOURCE_METADATA_JOIN_SQL,
         rollup_table=sql.Identifier(ROLLUP_TABLE),
-        has_transcript=HAS_TRANSCRIPT_SQL,
+        has_input=HAS_INPUT_SQL,
     )
     parameters = (
         *resource_metadata_join_parameters(run_info),
@@ -270,11 +274,12 @@ def fetch_course_resources(
     connection: Connection,
     course_id: str,
     run_info: RunInfo,
-    mime_type: str | None = None,
+    mime_types: Sequence[str] | None = None,
     resource_ids: list[str] | None = None,
 ) -> list[Resource]:
-    """The resources of the course that have a transcript, each with its metadata from this
-    model and resource prompt version. With `mime_type`, only the resources of that type.
+    """The resources of the course that have a transcript or readable PDF text, each with its
+    metadata from this model and resource prompt version. With `mime_types`, only the resources
+    of those types.
 
     With `resource_ids`, those resources are the course: they are matched on resource_id alone,
     whatever resource_transcripts.course_id says (a resource can be in several courses but that
@@ -284,34 +289,36 @@ def fetch_course_resources(
     Raises CourseSkippedError if there are none, or if any of them has no such metadata yet (the
     message lists the missing resource ids).
     """
-    # Ids, duration and languages come from resource_transcripts; the metadata from
+    # Ids, duration and languages come from resource_transcripts, and so does the length of a PDF's
+    # text (to estimate its duration, see normalise_durations); the metadata from
     # resource_metadata_<version>. A resource without metadata yet gets NULLs (LEFT JOIN).
     transcript_columns = ["resource_id", "duration_in_sec", "source_language", "source_languages"]
-    columns = [*transcript_columns, *RESOURCE_COLUMNS]
+    columns = [*transcript_columns, "pdf_chars", *RESOURCE_COLUMNS]
     query = sql.SQL(
         "SELECT {columns} FROM public.resource_transcripts t {join_metadata} "
-        "WHERE {of_course} AND {has_transcript} {of_type} ORDER BY t.resource_id"
+        "WHERE {of_course} AND {has_input} {of_type} ORDER BY t.resource_id"
     ).format(
         columns=sql.SQL(", ").join(
             [sql.Identifier("t", column) for column in transcript_columns]
+            + [sql.SQL("char_length(t.pdf_data) AS pdf_chars")]
             + [sql.Identifier("m", column) for column in RESOURCE_COLUMNS]
         ),
         join_metadata=RESOURCE_METADATA_JOIN_SQL,
         of_course=sql.SQL("t.resource_id = ANY(%s)" if resource_ids is not None else "t.course_id = %s"),
-        has_transcript=HAS_TRANSCRIPT_SQL,
-        of_type=sql.SQL("AND t.mime_type = %s" if mime_type else ""),
+        has_input=HAS_INPUT_SQL,
+        of_type=sql.SQL("AND t.mime_type = ANY(%s)" if mime_types else ""),
     )
     parameters = (
         *resource_metadata_join_parameters(run_info),
         list(resource_ids) if resource_ids is not None else course_id,
-        *([mime_type] if mime_type else []),
+        *([list(mime_types)] if mime_types else []),
     )
     with connection, connection.cursor() as cursor:
         cursor.execute(query, parameters)
         resources = [dict(zip(columns, row, strict=True)) for row in cursor.fetchall()]
 
     if not resources:
-        raise CourseSkippedError("no resource with a transcript")
+        raise CourseSkippedError("no resource with a transcript or readable PDF text")
     missing = [
         resource["resource_id"] for resource in resources if resource["description"] is None
     ]
@@ -323,13 +330,23 @@ def fetch_course_resources(
     return resources
 
 
+def estimated_pdf_seconds(text_length: int) -> int:
+    """The time to read a PDF whose text has `text_length` characters, in seconds: at
+    PDF_READING_WORDS_PER_MINUTE, kept between PDF_MIN_SECONDS and PDF_MAX_SECONDS."""
+    seconds = text_length / PDF_CHARS_PER_WORD / PDF_READING_WORDS_PER_MINUTE * 60
+    return round(min(PDF_MAX_SECONDS, max(PDF_MIN_SECONDS, seconds)))
+
+
 def normalise_durations(resources: list[Resource]) -> None:
     """Make every duration a number, so the rest of the code never checks for a missing one.
 
-    A missing duration counts as 0. If no resource has a duration, every resource gets 1 second,
-    so all of them count equally.
+    A PDF has no duration, so it counts as its estimated reading time (estimated_pdf_seconds, from
+    `pdf_chars`, the length of its text). Any other missing duration counts as 0. If no resource has
+    a duration, every resource gets 1 second, so all of them count equally.
     """
     for resource in resources:
+        if not resource["duration_in_sec"] and resource.get("pdf_chars"):
+            resource["duration_in_sec"] = estimated_pdf_seconds(resource["pdf_chars"])
         resource["duration_in_sec"] = resource["duration_in_sec"] or 0
     if not any(resource["duration_in_sec"] for resource in resources):
         for resource in resources:
@@ -878,12 +895,12 @@ def prepare_course(
     connection: Connection,
     course_id: str,
     run_info: RunInfo,
-    mime_type: str | None = None,
+    mime_types: Sequence[str] | None = None,
     resource_ids: list[str] | None = None,
 ) -> PreparedCourse:
-    """Read a course and do everything that needs no model. With `mime_type` and/or
+    """Read a course and do everything that needs no model. With `mime_types` and/or
     `resource_ids`, the course is rolled up from those of its resources only."""
-    resources = fetch_course_resources(connection, course_id, run_info, mime_type, resource_ids)
+    resources = fetch_course_resources(connection, course_id, run_info, mime_types, resource_ids)
     resources = order_like_learner_portal(course_id, resources)
     normalise_durations(resources)
     return PreparedCourse(

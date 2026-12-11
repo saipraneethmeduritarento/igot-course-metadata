@@ -2,7 +2,8 @@
 
 Generates metadata for iGOT courses with Gemini on Vertex AI. It works at two levels:
 
-- **Resource level.** One LLM call per resource (a video or audio item), made from its transcripts.
+- **Resource level.** One LLM call per resource, made from its transcripts (a video) or from its
+  extracted text (a PDF document).
 - **Course level.** The resource results are combined into one record per course. Code decides
   the fields that depend on duration (weighted by duration × confidence). The LLM writes only the
   text fields: description, course coverage, keywords and so on.
@@ -15,10 +16,10 @@ Run every step from the project root, in this order:
 
 | Step | Command | Reads | Writes |
 | --- | --- | --- | --- |
-| 1 | `python -m src.utils.combine_transcripts` | `data/input/transcripts/*.json` | `data/input/resource_transcripts.json` |
-| 2 | `python -m src.utils.load_transcripts_to_postgres` | `resource_transcripts.json` | table `resource_transcripts` |
-| 3 | `python -m src.resource_metadata.extraction` | `resource_transcripts`, reference masters | table `resource_metadata_v3_1` (one row per resource, model and prompt version), `data/output/resource_metadata_output/<model>_<prompt_version>/<resource_id>.json` |
-| 4 | `python -m src.course_metadata.extraction` | `resource_transcripts`, `resource_metadata_v3_1` (rows of the same model and `RESOURCE_PROMPT_VERSION`), content API | table `course_metadata_rollup_v3_1` (one row per course, model, course prompt version and resource prompt version), `data/output/course_metadata_output/<model>_course-<version>_resource-<version>/<course_id>.json` |
+| 1 | `python -m src.utils.combine_transcripts` | `data/input/transcripts/*.json`, `data/input/courses_run_1_vtt.csv` (optional) | `data/input/resource_transcripts.json` |
+| 2 | `python -m src.utils.load_transcripts_to_postgres` | `resource_transcripts.json` | table `resource_transcripts` (created, or updated in place) |
+| 3 | `python -m src.resource_metadata.extraction` | `resource_transcripts`, reference masters | table `resource_metadata_v4` (one row per resource, model and prompt version), `data/output/resource_metadata_output/<model>_<prompt_version>/<resource_id>.json` |
+| 4 | `python -m src.course_metadata.extraction` | `resource_transcripts`, `resource_metadata_v4` (rows of the same model and `RESOURCE_PROMPT_VERSION`), content API | table `course_metadata_rollup_v4` (one row per course, model, course prompt version and resource prompt version), `data/output/course_metadata_output/<model>_course-<version>_resource-<version>/<course_id>.json` |
 | 5 | `python -m src.utils.create_course_metadata_llm [course_id ...]` | `course_metadata_rollup` (the old table; not yet switched to v2) | table `course_metadata_llm` |
 
 Optional: `python -m src.utils.build_transcripts_table` exports `resource_transcripts.json` to a
@@ -26,28 +27,71 @@ CSV you can open in Excel. No other step reads this CSV.
 
 ### What each step does
 
-1. **combine_transcripts** joins three transcript files on `resource_id`, keeping every resource
+1. **combine_transcripts** joins the transcript files on `resource_id`, keeping every resource
    that appears in any of them. It keeps only resources whose status is `Live`, and skips the
    course rows in the video file (`mimeType` `application/vnd.ekstep.content-collection`). A
-   resource missing from the video file (it has only a VTT transcript) is kept when it has an
+   resource missing from the video file and with only a VTT transcript is kept when it has an
    audio transcript and `data/input/courses_run_1_vtt.csv` lists it as Live; its mime type and
-   status come from that CSV, and its duration is unknown. Each
-   resource gets one course: the video file's `course_id`, or the audio file's when the video file
-   has none. Course ids ending in `_rc` are restricted courses and are kept as is. The three files
-   are in `data/input/transcripts/` and each can be a JSON array or JSON Lines:
+   status come from that CSV, and its duration is unknown. The CSV's `mime_type` may be a label
+   (`Video MP4`, `PDF`) or the mime type itself (`application/pdf`).
+   **A resource with PDF text is kept without the CSV**, whether or not the CSV lists it, and
+   whatever its own `status` in the PDF file says (that field is not used). Its `status` column
+   is then NULL, unless the CSV lists it (the CSV's status is used). Each
+   resource gets one course: the audio file's, or the CSV's, or the PDF file's, or the video file's
+   when none of the others has one. Course ids ending in `_rc` are restricted courses and are kept
+   as is. The files are in `data/input/transcripts/` and each can be a JSON array or JSON Lines:
    - `video_mp4_transcripts.json`
    - `resource_language_from_audio_transcription.json`
    - `audio_vtt_transcripts_en.json`
-2. **load_transcripts_to_postgres** creates the database if it doesn't exist, then creates and
-   fills `public.resource_transcripts`. **It does nothing if the table already exists.** To
-   reload, drop the table first.
-3. **resource_metadata.extraction** builds one prompt per resource from its transcripts, sends it
+   - `pdf_data_ectracted.json` (optional; the text of PDF resources, in the `pdf_data` column.
+     The file name is spelled as it is on disk)
+2. **load_transcripts_to_postgres** creates the database if it doesn't exist, then creates
+   `public.resource_transcripts` if needed, adds any column it lacks (`pdf_data` and the `pdf_*` columns below) and upserts the
+   records: a resource that is already in the table is overwritten with the file's values, a new
+   one is added. So adding a course means rerunning steps 1 and 2; no table drop is needed. A row
+   is never deleted: a resource that is no longer in the JSON stays in the table until you remove
+   it.
+
+**PDF text.** The text of a PDF (`pdf_data`) is machine-extracted today (Tesseract OCR), so it can be
+badly damaged and out of reading order. Three more columns say what to expect of it:
+
+- `pdf_extraction`: how the text was made. `ocr` unless the PDF file says otherwise (for example
+  `llm`, once the text is extracted by a language model).
+- `pdf_order_quality`: the PDF file's `order_quality` (`clean`, `reordered_by_page` or
+  `unreliable_order`). In the prompt it becomes `order="reliable" | "by_page" | "unreliable"`.
+- `pdf_readability`: `good`, `poor` or `unreadable`, worked out by `combine_transcripts` (and by
+  `load_transcripts_to_postgres` for a JSON written without it) from [src/utils/pdf_text.py](src/utils/pdf_text.py):
+  fewer than 30 words, or almost no very common words ("the", "of", "and", and a few Hindi ones) and
+  few long words too, means `unreadable`; few common words but real long words (slides written in
+  bullet fragments) or somewhat few common words means `poor`. The check is lenient, because skipping
+  a PDF loses its content. **An unreadable PDF stays in the table but is neither extracted
+  nor rolled up** (a course is rolled up without it, as it is for a resource with no transcript), so the
+  model never pays for, or invents from, damaged text. A `poor` PDF is processed, and the prompt tells
+  the model to trust it less. When the text is later extracted by a language model, load it again
+  with the new `pdf_extraction`; the unreadable ones are then picked up on the next run.
+
+After upgrading, rerun steps 1 and 2: until step 2 has filled `pdf_readability`, no PDF is processed.
+
+**When a source is missing.** Nothing is filled in. `video_transcript`, `audio_transcript` and
+`pdf_data` are each NULL when their source has no (or blank) text for the resource. A video
+resource has NULL `pdf_data`, a PDF resource has NULL transcripts, and a video that has no VTT
+transcript has a NULL `audio_transcript`. `combine_transcripts` prints how many resources have each
+source, and how many have none of the three.
+3. **resource_metadata.extraction** builds one prompt per resource from its transcripts, or from its
+   PDF text (cleaned of control characters, blank runs and repeated page headers and footers, never
+   cut: a long document is sent whole), sends it with the system prompt of its kind (see
+   [Video and PDF prompts](#video-and-pdf-prompts)) filled
    with the KCM, SGOS and designations reference data, and drops any designation that isn't in
    the master list. Resources that already have metadata are skipped, so a rerun picks up where
    the last one stopped.
 4. **course_metadata.extraction** rolls up a course only after every resource in it that has a
-   transcript also has metadata; otherwise the course is skipped. It orders the resources the way
-   a learner sees them, using the Karmayogi Extended Content Read API. Responses are cached in
+   transcript or readable PDF text also has metadata; otherwise the course is skipped. It orders the resources the way
+   a learner sees them, using the Karmayogi Extended Content Read API. A PDF has no known duration
+   (the content API gives most PDFs a placeholder of 10 seconds), so it counts as its estimated reading
+   time: its text length at `PDF_READING_WORDS_PER_MINUTE`, kept between `PDF_MIN_SECONDS` and
+   `PDF_MAX_SECONDS` (all in `src/config.py`). That time is its weight in every duration-weighted
+   decision of the roll-up. `resource_transcripts.duration_in_sec` itself stays NULL. Every course,
+   of videos, PDFs or both, is rolled up with the same course prompt. Responses are cached in
    `data/input/course_api/<course_id>.json`. If the API can't be reached, the course is skipped.
 5. **create_course_metadata_llm** builds a flat copy of the roll-up that is easy to query. It
    keeps only the values (no confidence or rationale) and one theme/sub-theme per course. Running
@@ -66,8 +110,9 @@ resource. It writes the same tables and files as the two separate scripts.
 The courses, and the resources of each course, come from a CSV (`--csv`, default
 `data/input/courses_run_1_vtt.csv`; columns `content_id`, `resource_id` and `mime_type`):
 
-- Only the CSV's `video/mp4` resources ("Video MP4") are processed, and of those only the ones
-  `resource_transcripts` has a transcript for. The others are logged and left out.
+- Only the CSV's `video/mp4` ("Video MP4") and `application/pdf` ("PDF") resources are processed, and
+  of those only the ones `resource_transcripts` has a transcript or readable PDF text for. The others
+  (including unreadable PDFs and other types such as question sets) are logged and left out.
 - A course is rolled up from its CSV resources alone. A resource the database has under the
   course but the CSV does not list is not used.
 - A course with no such resource is skipped.
@@ -146,7 +191,9 @@ Put these files in `data/input/` (it is gitignored):
 - `sgos_sectors.json`: SGOS sectors, subsectors and themes (Domain)
 - `igot_designations.txt`: one designation name per line
 - the sample CSV named by `SAMPLE_IDS_PATH` in `src/config.py`: the default IDs to process (see above)
-- `transcripts/`: the three transcript files read by step 1
+- `transcripts/`: the transcript files read by step 1 (the PDF data file is optional)
+- `courses_run_1_vtt.csv` (optional): the resource list read by step 1; it must list a resource as
+  Live for a VTT-only resource to be kept (PDF resources do not need it)
 
 ## Configuration
 
@@ -157,12 +204,32 @@ Put these files in `data/input/` (it is gitignored):
   - `COURSE_LEARNING_MODE_MIN_SHARE`: the share that decides Online, Offline or Hybrid
   - `COURSE_EXCLUSION_MIN_SHARE`: the stricter minimum share for excluded roles
   - `COURSE_MAX_ITEMS`: the maximum number of items kept in each list field
+  - `PDF_READING_WORDS_PER_MINUTE`, `PDF_CHARS_PER_WORD`, `PDF_MIN_SECONDS`, `PDF_MAX_SECONDS`: how a
+    PDF's duration is estimated from its text (a PDF has no duration)
 - `RESOURCE_PROMPT_VERSION` and `COURSE_PROMPT_VERSION` in [src/config.py](src/config.py) pick
-  the prompt file (`v3.1` is [src/prompts_v3_1.py](src/prompts_v3_1.py); `v1` to `v3` are
-  `src/prompts.py`, `src/prompts_v2.py` and `src/prompts_v3.py`). Each version writes to its own
-  tables, `resource_metadata_<version>` and `course_metadata_rollup_<version>` (with `.` written
-  as `_`, e.g. `resource_metadata_v3_1`), so going back to
-  `v3` reads and writes the v3 tables again.
+  the prompt file (`v4`, which adds PDF input, is [src/prompts_v4.py](src/prompts_v4.py); `v3.1` is
+  [src/prompts_v3_1.py](src/prompts_v3_1.py); `v1` to `v3` are `src/prompts.py`,
+  `src/prompts_v2.py` and `src/prompts_v3.py`). Each version writes to its own tables,
+  `resource_metadata_<version>` and `course_metadata_rollup_<version>` (with `.` written as `_`, e.g.
+  `resource_metadata_v4`), so going back to `v3.1` reads and writes the v3.1 tables again. A new
+  version has no rows yet: every resource is extracted again with it.
+
+### Video and PDF prompts
+
+From `v4` on, a prompt file has one resource system prompt per kind of content, so videos and PDFs
+can be changed separately (`system_prompt()` in [src/prompt_versions.py](src/prompt_versions.py)
+picks one; older versions have a single prompt for both). The course roll-up keeps one prompt: the
+course model only sees the resources' metadata, which has the same shape for videos and PDFs.
+
+| Prompt in `src/prompts_v4.py` | Used for |
+|---|---|
+| `RESOURCE_METADATA_SYSTEM_PROMPT_VIDEO` | a resource with a video or audio transcript (only its transcripts are sent). Word for word the v3.1 prompt until it is changed |
+| `RESOURCE_METADATA_SYSTEM_PROMPT_PDF` | a resource with only PDF text (sent in `<pdf_text>`) |
+| `COURSE_METADATA_SYSTEM_PROMPT` | every course: videos and/or PDF documents |
+
+Both kinds of resource store their rows under the same `prompt_version` and in the same table. Each
+resource prompt has its own (billed) cache, created on the first call that needs it: a run without
+PDFs never creates the PDF cache.
 
 ## Layout
 
@@ -178,7 +245,8 @@ Put these files in `data/input/` (it is gitignored):
 - `src/resource_metadata/`: resource-level extraction (`extraction.py`) and models (`schema.py`)
 - `src/course_metadata/`: course roll-up (`extraction.py`), models (`schema.py`) and learner order
   from the content API (`course_structure.py`)
-- `src/utils/`: the transcript preparation scripts, the `course_metadata_llm` builder and
+- `src/utils/`: the transcript preparation scripts, the `course_metadata_llm` builder,
+  `pdf_text.py` (how readable a PDF's text is, and cleaning it for the prompt) and
   `text_matching.py` (rules for treating two presenters, references or abbreviations as the same)
 - `data/input/`, `data/output/`: inputs and generated metadata (both gitignored)
 - `tests/`: unit tests. They need no database, network or credentials

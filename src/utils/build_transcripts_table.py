@@ -20,6 +20,10 @@ COLUMNS = [
     ("mime_type", "mimeType"),
     ("audio_transcript", "audio_transcript"),
     ("video_transcript", "video_transcript"),
+    ("pdf_data", "pdf_data"),
+    ("pdf_extraction", "pdf_extraction"),
+    ("pdf_order_quality", "pdf_order_quality"),
+    ("pdf_readability", "pdf_readability"),
 ]
 
 

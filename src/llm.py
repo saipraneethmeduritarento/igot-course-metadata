@@ -19,6 +19,7 @@ import random
 import threading
 import time
 from collections import Counter
+from collections.abc import Callable
 from typing import Protocol, Sequence, TypeVar
 
 from google import genai
@@ -207,9 +208,44 @@ class GeminiProvider:
         )
 
 
+class LazyProvider:
+    """A provider that is built on its first call, not before.
+
+    Building a GeminiProvider creates a (billed) prompt cache, so a provider that a run may not
+    need (e.g. the PDF prompt in a run with only videos) is wrapped in this: its cache is created
+    only if a call is made. The build is synchronous, so under asyncio it runs once, before the
+    first call's first `await`; the lock covers calls from threads.
+    """
+
+    def __init__(self, build: Callable[[], LLMProvider]):
+        self._build = build
+        self._provider: LLMProvider | None = None
+        self._lock = threading.Lock()
+
+    @property
+    def built(self) -> bool:
+        return self._provider is not None
+
+    def get(self) -> LLMProvider:
+        with self._lock:
+            if self._provider is None:
+                self._provider = self._build()
+            return self._provider
+
+    def generate(self, user_message: str, json_schema: dict) -> str:
+        return self.get().generate(user_message, json_schema)
+
+    async def agenerate(self, user_message: str, json_schema: dict) -> str:
+        return await self.get().agenerate(user_message, json_schema)
+
+
 class LLMClient:
     """Calls a provider, validates its answer against a Pydantic model, and retries the failures
     that can go away (see RetryPolicy).
+
+    Each call may name its own provider (e.g. the one with the PDF system prompt); by default it
+    uses the client's. All calls share the client's quota pause and give-up state, whatever
+    provider they use, since they all draw on the same model quota.
 
     A quota error (429) pauses every call made through this client until its wait is over, so
     calls running together do not keep hitting the exhausted quota. When `quota_give_up_after`
@@ -227,7 +263,10 @@ class LLMClient:
         self._paused_until = 0.0  # no call starts before this _now() time (set by a 429)
         self._quota_give_ups = 0  # requests in a row that used every attempt on quota errors
 
-    def generate(self, user_message: str, output_model: type[Output]) -> Output:
+    def generate(
+        self, user_message: str, output_model: type[Output], provider: LLMProvider | None = None
+    ) -> Output:
+        provider = provider or self.provider
         json_schema = output_model.model_json_schema()
         failures: Counter[str] = Counter()
         attempt = 0
@@ -235,7 +274,7 @@ class LLMClient:
             self._wait_out_pause_sync()
             attempt += 1
             try:
-                result = self._parse(self.provider.generate(user_message, json_schema), output_model)
+                result = self._parse(provider.generate(user_message, json_schema), output_model)
             except Exception as error:
                 delay = self._retry_delay(error, attempt, failures)
                 if delay is None:
@@ -245,7 +284,10 @@ class LLMClient:
             self._quota_give_ups = 0
             return result
 
-    async def agenerate(self, user_message: str, output_model: type[Output]) -> Output:
+    async def agenerate(
+        self, user_message: str, output_model: type[Output], provider: LLMProvider | None = None
+    ) -> Output:
+        provider = provider or self.provider
         json_schema = output_model.model_json_schema()
         failures: Counter[str] = Counter()
         attempt = 0
@@ -253,7 +295,7 @@ class LLMClient:
             await self._wait_out_pause()
             attempt += 1
             try:
-                text = await self.provider.agenerate(user_message, json_schema)
+                text = await provider.agenerate(user_message, json_schema)
                 result = self._parse(text, output_model)
             except Exception as error:
                 delay = self._retry_delay(error, attempt, failures)

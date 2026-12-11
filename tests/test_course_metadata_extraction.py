@@ -26,10 +26,13 @@ from src.course_metadata.extraction import (
 )
 from src.course_metadata.schema import CourseMetadata, CourseTextMetadata
 from src.prompt_versions import PROMPT_MODULES, prompts_for
-from src.prompts import COURSE_METADATA_SYSTEM_PROMPT
 from src.resource_metadata.schema import Keyword
+from tests.sql_text import sql_text
 
-PROMPT_EXAMPLE = re.search(r"```json\n(.*?)\n```", COURSE_METADATA_SYSTEM_PROMPT, re.S).group(1)
+# The example JSON of the prompt the code uses (the version named in src/config.py).
+PROMPT_EXAMPLE = re.search(
+    r"```json\n(.*?)\n```", COURSE_PROMPTS.COURSE_METADATA_SYSTEM_PROMPT, re.S
+).group(1)
 
 
 def judged(value, confidence=1.0):
@@ -51,6 +54,7 @@ def resource(resource_id, duration, area="Domain", level="Operational", **overri
     """A resource with complete metadata (a Domain path by default). Pass fields to override."""
     row = {
         "resource_id": resource_id, "duration_in_sec": duration, "source_language": None, "source_languages": None,
+        "pdf_chars": None,
         "presenters": [], "course_coverage": "d", "description": "summary", "learning_outcomes": [], "keywords_list": [], "reference_resources": [],
         "learning_level": judged("Beginner"), "learning_mode": judged("Online"),
         "prerequisites": [], "bloom_taxonomy": [],
@@ -525,7 +529,7 @@ def test_create_table_has_the_run_columns_in_its_primary_key():
 
 
 def test_every_prompt_module_has_its_own_version_and_the_configured_one_is_used():
-    assert set(PROMPT_MODULES) == {"v1", "v2", "v3", "v3.1"}
+    assert set(PROMPT_MODULES) == {"v1", "v2", "v3", "v3.1", "v4"}
     assert COURSE_PROMPTS is prompts_for(COURSE_PROMPT_VERSION)
     with pytest.raises(ValueError, match="Unknown prompt version 'v0'"):
         prompts_for("v0")
@@ -598,7 +602,9 @@ class FakeConnection:
     """Stands in for a psycopg2 connection whose query returns the given resources."""
 
     def __init__(self, resources):
-        self.columns = ["resource_id", "duration_in_sec", "source_language", "source_languages", *RESOURCE_COLUMNS]
+        self.columns = [
+            "resource_id", "duration_in_sec", "source_language", "source_languages", "pdf_chars", *RESOURCE_COLUMNS
+        ]
         self.rows = [tuple(r[column] for column in self.columns) for r in resources]
 
     def __enter__(self):
@@ -640,18 +646,18 @@ def test_resource_metadata_is_read_for_the_runs_model_and_resource_prompt_versio
     assert connection.params == ("gemini-test", "v8", "c1")
 
 
-def test_a_mime_type_limits_the_course_to_resources_of_that_type():
+def test_mime_types_limit_the_course_to_resources_of_those_types():
     connection = FakeConnection([resource("a", 100)])
-    fetch_course_resources(connection, "c1", RUN_INFO, "video/mp4")
-    assert connection.params == ("gemini-test", "v8", "c1", "video/mp4")
-    assert "mime_type" in repr(connection.query)
+    fetch_course_resources(connection, "c1", RUN_INFO, ["video/mp4", "application/pdf"])
+    assert connection.params == ("gemini-test", "v8", "c1", ["video/mp4", "application/pdf"])
+    assert "mime_type = ANY" in repr(connection.query)
 
 
 def test_resource_ids_are_the_course_whatever_course_resource_transcripts_files_them_under():
     # A resource reused by a program can be stored under the program's id, not the course's.
     connection = FakeConnection([resource("a", 100)])
-    fetch_course_resources(connection, "c1", RUN_INFO, "video/mp4", ["a", "b"])
-    assert connection.params == ("gemini-test", "v8", ["a", "b"], "video/mp4")
+    fetch_course_resources(connection, "c1", RUN_INFO, ["video/mp4"], ["a", "b"])
+    assert connection.params == ("gemini-test", "v8", ["a", "b"], ["video/mp4"])
     assert "resource_id = ANY" in repr(connection.query)
     assert "course_id" not in repr(connection.query)
 
@@ -777,3 +783,60 @@ def test_course_run_stops_when_the_quota_is_exhausted(course_run):
     assert summary.stopped_on_quota
     assert summary.to_retry == ["c_quota", "c2", "c3"]
     assert summary.exit_code == 1
+
+
+# --- PDF resources in the roll-up --------------------------------------------------------------
+
+from src.config import PDF_MAX_SECONDS, PDF_MIN_SECONDS  # noqa: E402
+from src.course_metadata.extraction import estimated_pdf_seconds  # noqa: E402
+
+
+def test_a_pdf_is_estimated_at_its_reading_time():
+    # 200 words a minute, 6 characters a word: 12,000 characters are 2,000 words, ten minutes.
+    assert estimated_pdf_seconds(12_000) == 600
+
+
+def test_a_pdfs_estimate_is_kept_between_the_minimum_and_the_maximum():
+    assert estimated_pdf_seconds(10) == PDF_MIN_SECONDS
+    assert estimated_pdf_seconds(1_131_333) == PDF_MAX_SECONDS  # the longest PDF we have
+
+
+def test_a_pdf_without_a_duration_counts_as_its_estimated_reading_time():
+    resources = [resource("video", 600), resource("pdf", None, pdf_chars=12_000)]
+    normalise_durations(resources)
+    assert [r["duration_in_sec"] for r in resources] == [600, 600]
+    assert '"duration_share":0.5' in build_user_prompt(resources)
+
+
+def test_a_pdf_that_has_a_duration_keeps_it():
+    resources = [resource("pdf", 300, pdf_chars=999_999)]
+    normalise_durations(resources)
+    assert resources[0]["duration_in_sec"] == 300
+
+
+def test_a_course_of_pdfs_only_is_weighted_by_their_length_not_equally():
+    resources = [resource("long", None, pdf_chars=12_000), resource("short", None, pdf_chars=6_000)]
+    normalise_durations(resources)
+    assert [r["duration_in_sec"] for r in resources] == [600, 300]
+
+
+def test_a_video_without_a_duration_still_counts_as_zero_next_to_a_pdf():
+    resources = [resource("video", None), resource("pdf", None, pdf_chars=6_000)]
+    normalise_durations(resources)
+    assert [r["duration_in_sec"] for r in resources] == [0, 300]
+
+
+def test_a_long_pdf_cannot_outweigh_a_course_of_videos():
+    resources = [*(resource(f"v{i}", 600) for i in range(5)), resource("book", None, pdf_chars=1_000_000)]
+    normalise_durations(resources)
+    assert resources[-1]["duration_in_sec"] == PDF_MAX_SECONDS
+    assert resources[-1]["duration_in_sec"] / sum(r["duration_in_sec"] for r in resources) < 0.3
+
+
+def test_the_course_query_reads_the_length_of_each_pdf_text_and_needs_an_input_for_every_resource():
+    connection = FakeConnection([resource("a", 100)])
+    fetch_course_resources(connection, "c1", RUN_INFO)
+    query = sql_text(connection.query)
+    assert "char_length(t.pdf_data) AS pdf_chars" in query
+    assert "pdf_readability IN ('good', 'poor')" in query
+

@@ -1,6 +1,7 @@
 """Resource-level metadata extraction.
 
-For each resource: read its transcripts from public.resource_transcripts, ask the LLM for metadata,
+For each resource: read its inputs from public.resource_transcripts (the video and audio
+transcripts of a video, or the text of a PDF), ask the LLM for metadata,
 store one row in public.resource_metadata_<version> (one column per metadata field), and write the full
 response to <RESOURCE_METADATA_OUTPUT_DIR>/<model>_<prompt_version>/<resource_id>.json.
 public.resource_transcripts itself is only read, never changed.
@@ -20,6 +21,7 @@ import logging
 import re
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 import psycopg2
 from psycopg2 import sql
@@ -29,11 +31,12 @@ from src.config import (
     DEFAULT_MODEL_ENV_VAR,
     RESOURCE_METADATA_OUTPUT_DIR,
     RESOURCE_PROMPT_VERSION,
+    LLMSettings,
     load_db_dsn,
     load_llm_settings,
 )
-from src.llm import GeminiProvider, LLMClient
-from src.prompt_versions import prompts_for
+from src.llm import GeminiProvider, LazyProvider, LLMClient, LLMProvider
+from src.prompt_versions import KINDS, PDF, RESOURCE_SYSTEM_PROMPT, VIDEO, prompts_for, system_prompt
 from src.reference_data import load_designation_names, load_designations, load_kcm_catalogue, load_sgos_tree
 from src.resource_metadata.schema import Designation, ResourceMetadata
 from src.runner import (
@@ -45,6 +48,7 @@ from src.runner import (
     selected_ids,
     write_retry_file,
 )
+from src.utils.pdf_text import EXTRACTIONS, UNREADABLE, USABLE_READABILITIES, clean_pdf_text
 
 logger = logging.getLogger(__name__)
 
@@ -69,8 +73,39 @@ RUN_COLUMNS = ["model_used", "prompt_version"]
 METADATA_COLUMNS = list(ResourceMetadata.model_fields)
 TEXT_COLUMNS = {"course_coverage", "description"}  # every other metadata column is JSONB
 
+# One provider (system prompt and its cache) per kind of resource: VIDEO or PDF.
+Providers = dict[str, LLMProvider]
+
+
+class ResourcePrompt(NamedTuple):
+    """The user prompt of a resource, and the kind of system prompt it goes with."""
+
+    kind: str  # VIDEO or PDF (src/prompt_versions.py)
+    text: str
+
+
 # Matches `[Segment: Video Time: ...]`, with or without the surrounding `**`.
 SEGMENT_MARKER = re.compile(r"(?:\*\*)?\[Segment:[^\]]*\](?:\*\*)?")
+
+# A resource can be processed when it has a video or audio transcript, or PDF text that is readable
+# (resource_transcripts.pdf_readability, set when the transcripts are loaded). The course roll-up
+# uses this same test, so that it never waits for a resource that is not extracted.
+HAS_INPUT_SQL = sql.SQL(
+    "(COALESCE(TRIM(t.video_transcript), '') <> '' OR COALESCE(TRIM(t.audio_transcript), '') <> '' "
+    "OR t.pdf_readability IN ({readabilities}))"
+).format(readabilities=sql.SQL(", ").join(sql.Literal(value) for value in USABLE_READABILITIES))
+
+# The `order` attribute of <pdf_text> by the `order_quality` of the PDF file (stored in
+# resource_transcripts.pdf_order_quality). A value already in the prompt's own words is kept, so a
+# future text extraction can write them directly.
+PDF_ORDER = {
+    "clean": "reliable",
+    "reordered_by_page": "by_page",
+    "unreliable_order": "unreliable",
+    "reliable": "reliable",
+    "by_page": "by_page",
+    "unreliable": "unreliable",
+}
 
 
 class ResourceSkippedError(Exception):
@@ -82,25 +117,26 @@ class ResourceSkippedError(Exception):
 
 def find_pending_resource_ids(connection: Connection, run_info: RunInfo) -> list[str]:
     """Resources that have no metadata yet from this model and prompt version, and have at least
-    one transcript.
+    one input: a transcript, or readable PDF text (HAS_INPUT_SQL).
 
-    Resources without any transcript are left out (they are never sent to the model);
-    how many were left out is logged.
+    Resources without any input are left out (they are never sent to the model), among them the
+    PDFs whose text is unreadable; how many were left out is logged.
     """
-    has_transcript = "(btrim(COALESCE(t.video_transcript, '')) <> '' OR btrim(COALESCE(t.audio_transcript, '')) <> '')"
     query = sql.SQL(
-        "SELECT t.resource_id, " + has_transcript + " FROM public.resource_transcripts t "
+        "SELECT t.resource_id, {has_input} FROM public.resource_transcripts t "
         "WHERE NOT EXISTS (SELECT 1 FROM public.{table} m WHERE m.resource_id = t.resource_id "
         "AND m.model_used = %s AND m.prompt_version = %s) "
         "ORDER BY t.resource_id"
-    ).format(table=sql.Identifier(METADATA_TABLE))
+    ).format(has_input=HAS_INPUT_SQL, table=sql.Identifier(METADATA_TABLE))
     with connection, connection.cursor() as cursor:
         cursor.execute(query, (run_info["model_used"], run_info["prompt_version"]))
         rows = cursor.fetchall()
 
     pending = [resource_id for resource_id, has in rows if has]
     if len(pending) < len(rows):
-        logger.info("Left out %d resources with no transcript.", len(rows) - len(pending))
+        logger.info(
+            "Left out %d resources with no transcript and no readable PDF text.", len(rows) - len(pending)
+        )
     return pending
 
 
@@ -126,10 +162,12 @@ def leave_out_done(connection: Connection, resource_ids: list[str], run_info: Ru
 # --- Building the prompts ----------------------------------------------------------------------
 
 
-def build_system_prompt() -> str:
-    """The system prompt with the reference data filled in. Same for every resource."""
+def build_system_prompt(kind: str = VIDEO) -> str:
+    """The system prompt of `kind` (VIDEO or PDF) with the reference data filled in. Same for every
+    resource of that kind."""
     return (
-        RESOURCE_PROMPTS.RESOURCE_METADATA_SYSTEM_PROMPT.replace("{{KCM_CATALOGUE}}", load_kcm_catalogue())
+        system_prompt(RESOURCE_PROMPTS, RESOURCE_SYSTEM_PROMPT, kind)
+        .replace("{{KCM_CATALOGUE}}", load_kcm_catalogue())
         .replace("{{SGOS_TREE}}", load_sgos_tree())
         .replace("{{DESIGNATION_LIST}}", load_designations())
     )
@@ -140,21 +178,32 @@ def clean_video_transcript(text: str | None) -> str:
     return re.sub(r"\s+", " ", SEGMENT_MARKER.sub(" ", text or "")).strip()
 
 
-def fetch_user_prompts(connection: Connection, resource_ids: list[str]) -> dict[str, str]:
-    """Read the transcripts of `resource_ids` in one query and build each user prompt.
+def resource_providers(settings: LLMSettings) -> Providers:
+    """One provider per kind of resource, each with its own system prompt. Each creates its
+    (billed) prompt cache on its first call, so a run without PDFs never creates the PDF one."""
+    return {
+        kind: LazyProvider(lambda kind=kind: GeminiProvider(settings, build_system_prompt(kind)))
+        for kind in KINDS
+    }
 
-    A resource that is not in resource_transcripts, or has no usable transcript, is left out
+
+def fetch_user_prompts(connection: Connection, resource_ids: list[str]) -> dict[str, ResourcePrompt]:
+    """Read the inputs of `resource_ids` in one query and build each user prompt.
+
+    A resource that is not in resource_transcripts, or has no usable input, is left out
     (and logged).
     """
     with connection, connection.cursor() as cursor:
+        # The columns after resource_id are the arguments of build_user_prompt, in its order.
         cursor.execute(
-            "SELECT resource_id, video_transcript, audio_transcript "
+            "SELECT resource_id, video_transcript, audio_transcript, "
+            "pdf_data, pdf_extraction, pdf_order_quality, pdf_readability "
             "FROM public.resource_transcripts WHERE resource_id = ANY(%s)",
             (resource_ids,),
         )
-        rows = {resource_id: transcripts for resource_id, *transcripts in cursor.fetchall()}
+        rows = {resource_id: inputs for resource_id, *inputs in cursor.fetchall()}
 
-    prompts: dict[str, str] = {}
+    prompts: dict[str, ResourcePrompt] = {}
     for resource_id in resource_ids:
         try:
             if resource_id not in rows:
@@ -165,20 +214,53 @@ def fetch_user_prompts(connection: Connection, resource_ids: list[str]) -> dict[
     return prompts
 
 
-def build_user_prompt(video_transcript: str | None, audio_transcript: str | None) -> str:
-    """The user prompt for a resource's transcripts. Raises ResourceSkippedError if both are empty."""
+def pdf_text_block(
+    text: str, extraction: str | None, order_quality: str | None, readability: str | None
+) -> str:
+    """`<pdf_text ...>` with the cleaned text. Its attributes tell the model how far to trust the
+    text (see "PDF text" in the prompt); one that is unknown is left out."""
+    attributes = {
+        "extraction": extraction if extraction in EXTRACTIONS else None,
+        "order": PDF_ORDER.get(order_quality or ""),
+        "quality": readability if readability in USABLE_READABILITIES else None,
+    }
+    opening = "".join(f' {name}="{value}"' for name, value in attributes.items() if value)
+    return f"<pdf_text{opening}>\n{text}\n</pdf_text>"
+
+
+def build_user_prompt(
+    video_transcript: str | None,
+    audio_transcript: str | None,
+    pdf_text: str | None = None,
+    pdf_extraction: str | None = None,
+    pdf_order_quality: str | None = None,
+    pdf_readability: str | None = None,
+) -> ResourcePrompt:
+    """The user prompt for a resource's inputs, with the kind of system prompt it goes with.
+
+    A resource with a video or audio transcript is a VIDEO: only its transcripts are sent. A
+    resource with only PDF text is a PDF: its cleaned text is sent in <pdf_text>, unless its
+    readability is UNREADABLE. Raises ResourceSkippedError if nothing usable is left.
+    """
     transcripts = {
         "video_transcript": clean_video_transcript(video_transcript),
         "audio_transcript": (audio_transcript or "").strip(),
     }
-    present = {name: text for name, text in transcripts.items() if text}
-    if not present:
-        raise ResourceSkippedError("no usable transcript")
+    blocks = [f"<{name}>\n{text}\n</{name}>" for name, text in transcripts.items() if text]
+    if blocks:
+        kind = VIDEO
+    else:
+        kind = PDF
+        cleaned_pdf_text = clean_pdf_text(pdf_text) if pdf_readability != UNREADABLE else ""
+        if cleaned_pdf_text:
+            blocks.append(pdf_text_block(cleaned_pdf_text, pdf_extraction, pdf_order_quality, pdf_readability))
 
-    transcript_blocks = [f"<{name}>\n{text}\n</{name}>" for name, text in present.items()]
-    return RESOURCE_PROMPTS.RESOURCE_METADATA_USER_PROMPT.format(
-        transcripts="\n\n".join(transcript_blocks)
-    )
+    if not blocks:
+        raise ResourceSkippedError(
+            "unreadable PDF text" if (pdf_text or "").strip() else "no usable transcript or PDF text"
+        )
+    text = RESOURCE_PROMPTS.RESOURCE_METADATA_USER_PROMPT.format(transcripts="\n\n".join(blocks))
+    return ResourcePrompt(kind, text)
 
 
 # --- Checking designations ---------------------------------------------------------------------
@@ -309,13 +391,15 @@ def save_metadata_file(resource_id: str, metadata: ResourceMetadata, run_info: R
 async def process_resource(
     connection: Connection,
     llm: LLMClient,
+    providers: Providers,
     resource_id: str,
-    user_prompt: str,
+    prompt: ResourcePrompt,
     run_info: RunInfo,
     valid_names: frozenset[str],
 ) -> None:
-    """Ask the model for the resource's metadata and save it. Raises if either fails."""
-    metadata = await llm.agenerate(user_prompt, ResourceMetadata)
+    """Ask the model for the resource's metadata, with the system prompt of its kind (VIDEO or
+    PDF), and save it. Raises if either fails."""
+    metadata = await llm.agenerate(prompt.text, ResourceMetadata, providers[prompt.kind])
     metadata = validate_designations(metadata, valid_names, resource_id)
     # File first: if the database save fails, the billed response is still kept.
     save_metadata_file(resource_id, metadata, run_info)
@@ -365,12 +449,14 @@ async def extract_resource_metadata(
             batch_size,
         )
 
-        # Built after the resources are known: this creates the (billed) prompt cache.
-        llm = LLMClient(GeminiProvider(settings, build_system_prompt()), concurrency, settings.retry)
+        # Built after the resources are known. Each kind's (billed) prompt cache is created on its
+        # first call, so only the kinds this run has get one.
+        providers = resource_providers(settings)
+        llm = LLMClient(providers[VIDEO], concurrency, settings.retry)
         valid_names = load_designation_names()
 
-        async def process_one(resource_id: str, user_prompt: str) -> None:
-            await process_resource(connection, llm, resource_id, user_prompt, run_info, valid_names)
+        async def process_one(resource_id: str, prompt: ResourcePrompt) -> None:
+            await process_resource(connection, llm, providers, resource_id, prompt, run_info, valid_names)
 
         summary = await run_pool(
             resource_ids,

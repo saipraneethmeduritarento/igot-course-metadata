@@ -53,17 +53,28 @@ COURSE_MAX_ITEMS = {
     "domain_competencies": 5,
 }
 
+# PDF resources have no known duration (resource_transcripts.duration_in_sec is NULL, and the
+# `duration` the content API gives them is mostly a placeholder: 10 seconds). So that they count in
+# the duration-weighted roll-up, a PDF's duration is estimated from the length of its text: the time
+# to read it, kept between a minimum and a maximum so that a tiny PDF still counts and a very long
+# one (a manual, an annual report) cannot outweigh a whole course of videos.
+PDF_READING_WORDS_PER_MINUTE = 200
+PDF_CHARS_PER_WORD = 6  # a word and the space after it, in OCR text
+PDF_MIN_SECONDS = 60
+PDF_MAX_SECONDS = 1200
+
 # Which prompt module each pipeline uses: "v1" (src/prompts.py), "v2" (src/prompts_v2.py),
-# "v3" (src/prompts_v3.py) or "v3.1" (src/prompts_v3_1.py). Each version also names its table:
+# "v3" (src/prompts_v3.py), "v3.1" (src/prompts_v3_1.py) or "v4" (src/prompts_v4.py: adds PDF
+# input). Each version also names its table:
 # resource_metadata_<RESOURCE_PROMPT_VERSION> and course_metadata_rollup_<COURSE_PROMPT_VERSION>,
 # with "." written as "_" (so v3.1 writes resource_metadata_v3_1 and course_metadata_rollup_v3_1;
-# the v3 tables are kept).
+# the older tables are kept).
 # Resource extraction: stored in resource_metadata_<version>.prompt_version, next to `model_used`.
-RESOURCE_PROMPT_VERSION = "v3.1"
+RESOURCE_PROMPT_VERSION = "v4"
 # Course roll-up: stored in course_metadata_rollup_<version>.prompt_version. The roll-up reads the
 # resource rows of RESOURCE_PROMPT_VERSION and of the same model, and stores that version in
 # course_metadata_rollup_<version>.resource_prompt_version.
-COURSE_PROMPT_VERSION = "v3.1"
+COURSE_PROMPT_VERSION = "v4"
 
 
 @dataclass(frozen=True)

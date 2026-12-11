@@ -3,8 +3,9 @@
 The CSV (--csv, default data/input/courses_run_1_vtt.csv; columns content_id, resource_id,
 mime_type) says which courses to process and which resources make up each course. For each
 course, in file order:
-  1. Take its resources from the CSV: only the video/mp4 ones (RESOURCE_MIME_TYPE), and of those
-     only the ones public.resource_transcripts has a transcript for.
+  1. Take its resources from the CSV: only the video/mp4 and application/pdf ones
+     (RESOURCE_MIME_TYPES), and of those only the ones public.resource_transcripts has a transcript
+     or readable PDF text for.
   2. Extract metadata for those that have none yet from this model and resource prompt version,
      several at a time (src.resource_metadata.extraction does the work and the saving).
   3. As soon as every one of them has metadata, roll the course up from those resources alone
@@ -41,7 +42,8 @@ from psycopg2 import sql
 from src.config import DEFAULT_MODEL_ENV_VAR, INPUT_DIR, load_db_dsn, load_llm_settings
 from src.course_metadata import extraction as course_extraction
 from src.course_metadata.extraction import CourseSkippedError
-from src.llm import GeminiProvider, LLMClient, QuotaExhaustedError, describe
+from src.llm import GeminiProvider, LLMClient, LLMProvider, QuotaExhaustedError, describe
+from src.prompt_versions import KINDS, VIDEO
 from src.reference_data import load_designation_names
 from src.resource_metadata import extraction as resource_extraction
 from src.runner import RunSummary, log_summary, positive_int, write_retry_file
@@ -60,9 +62,12 @@ DEFAULT_COURSES_CSV = INPUT_DIR / "courses_run_1_vtt.csv"
 # (resources, then roll-up) before starting the next.
 DEFAULT_PARALLEL_COURSES = 1
 
-# Only resources of this mime type are processed, in the CSV and in resource_transcripts.
-RESOURCE_MIME_TYPE = "video/mp4"
-OF_RESOURCE_TYPE_SQL = sql.SQL("t.mime_type = {}").format(sql.Literal(RESOURCE_MIME_TYPE))
+# Only resources of these mime types are processed, in the CSV and in resource_transcripts: videos
+# and PDF documents.
+RESOURCE_MIME_TYPES = ("video/mp4", "application/pdf")
+OF_RESOURCE_TYPE_SQL = sql.SQL("t.mime_type IN ({})").format(
+    sql.SQL(", ").join(sql.Literal(mime_type) for mime_type in RESOURCE_MIME_TYPES)
+)
 
 
 class CourseIncompleteError(Exception):
@@ -73,7 +78,7 @@ class CourseIncompleteError(Exception):
 
 
 def read_course_resources(path: Path) -> CourseResources:
-    """Course id -> its RESOURCE_MIME_TYPE resource ids, from the CSV's content_id (or course_id),
+    """Course id -> its RESOURCE_MIME_TYPES resource ids, from the CSV's content_id (or course_id),
     resource_id and mime_type columns (mime type labels such as "Video MP4" are understood).
     Courses and resources keep the file's order; resources of other types are left out (and
     counted)."""
@@ -86,20 +91,22 @@ def read_course_resources(path: Path) -> CourseResources:
             if not course_id or not resource_id:
                 continue
             label = (row.get("mime_type") or "").strip()
-            if MIME_TYPE_OF_LABEL.get(label, label) != RESOURCE_MIME_TYPE:
+            if MIME_TYPE_OF_LABEL.get(label, label) not in RESOURCE_MIME_TYPES:
                 other_types += 1
                 continue
             resources = courses.setdefault(course_id, [])
             if resource_id not in resources:
                 resources.append(resource_id)
     if other_types:
-        logger.info("Left out %d resources of %s that are not %s.", other_types, path, RESOURCE_MIME_TYPE)
+        logger.info(
+            "Left out %d resources of %s that are not %s.", other_types, path, " or ".join(RESOURCE_MIME_TYPES)
+        )
     return courses
 
 
 def find_transcribed_resource_ids(connection: Connection, resource_ids: list[str]) -> list[str]:
-    """`resource_ids` (order kept) that resource_transcripts has as RESOURCE_MIME_TYPE, with a
-    transcript. The others cannot be processed.
+    """`resource_ids` (order kept) that resource_transcripts has as one of RESOURCE_MIME_TYPES, with
+    a transcript or readable PDF text. The others cannot be processed.
 
     Matched on resource_id alone: resource_transcripts.course_id is not used. A resource can be
     in several courses (e.g. a course and a program that reuses its videos), but that column
@@ -107,8 +114,8 @@ def find_transcribed_resource_ids(connection: Connection, resource_ids: list[str
     course."""
     query = sql.SQL(
         "SELECT t.resource_id FROM public.resource_transcripts t "
-        "WHERE t.resource_id = ANY(%s) AND {has_transcript} AND {of_type}"
-    ).format(has_transcript=course_extraction.HAS_TRANSCRIPT_SQL, of_type=OF_RESOURCE_TYPE_SQL)
+        "WHERE t.resource_id = ANY(%s) AND {has_input} AND {of_type}"
+    ).format(has_input=resource_extraction.HAS_INPUT_SQL, of_type=OF_RESOURCE_TYPE_SQL)
     with connection, connection.cursor() as cursor:
         cursor.execute(query, (resource_ids,))
         found = {row[0] for row in cursor.fetchall()}
@@ -137,10 +144,14 @@ class Pipeline:
         *,
         concurrency: int,
         redo_done: bool = False,
+        resource_providers: dict[str, LLMProvider] | None = None,
     ):
         self.connection = connection
         self.resource_llm = resource_llm
         self.course_llm = course_llm
+        # The provider (system prompt) of each kind of resource, VIDEO or PDF. Without them, every
+        # kind uses the client's own provider. A course has a single prompt: course_llm's.
+        self.resource_providers = resource_providers or {kind: resource_llm.provider for kind in KINDS}
         self.resource_run = resource_run
         self.course_run = course_run
         self.valid_designations = valid_designations
@@ -194,15 +205,15 @@ class Pipeline:
         if len(resource_ids) < len(listed):
             missing = [resource_id for resource_id in listed if resource_id not in resource_ids]
             logger.warning(
-                "%s: %d of %d resources in the CSV have no transcript in resource_transcripts "
-                "and are left out: %s",
+                "%s: %d of %d resources in the CSV have no transcript or readable PDF text in "
+                "resource_transcripts and are left out: %s",
                 course_id,
                 len(missing),
                 len(listed),
                 ", ".join(missing),
             )
         if not resource_ids:
-            raise CourseSkippedError(f"no {RESOURCE_MIME_TYPE} resource with a transcript")
+            raise CourseSkippedError("no video or PDF resource with a transcript or readable PDF text")
         to_extract = (
             resource_ids
             if self.redo_done
@@ -215,9 +226,9 @@ class Pipeline:
             await self.extract_resources(course_id, to_extract)
 
         # From these resources only. Raises CourseSkippedError if one still has no metadata
-        # (e.g. no usable transcript) or the course structure cannot be read.
+        # (e.g. no usable input) or the course structure cannot be read.
         course = course_extraction.prepare_course(
-            self.connection, course_id, self.course_run, RESOURCE_MIME_TYPE, resource_ids
+            self.connection, course_id, self.course_run, RESOURCE_MIME_TYPES, resource_ids
         )
         await self.call_model(
             course_extraction.process_course(
@@ -234,6 +245,7 @@ class Pipeline:
                 resource_extraction.process_resource(
                     self.connection,
                     self.resource_llm,
+                    self.resource_providers,
                     resource_id,
                     prompts[resource_id],
                     self.resource_run,
@@ -278,7 +290,7 @@ def choose_courses(course_resources: CourseResources, requested_ids: list[str] |
         logger.warning(
             "Left out %d requested courses that are not in the CSV (or have no %s resource): %s",
             len(unknown),
-            RESOURCE_MIME_TYPE,
+            " or ".join(RESOURCE_MIME_TYPES),
             ", ".join(unknown),
         )
     return [course_id for course_id in requested_ids if course_id in course_resources]
@@ -337,12 +349,10 @@ async def run_pipeline(
             parallel_courses,
         )
 
-        # Built after the courses are known: each creates a (billed) prompt cache.
-        resource_llm = LLMClient(
-            GeminiProvider(settings, resource_extraction.build_system_prompt()),
-            concurrency,
-            settings.retry,
-        )
+        # Built after the courses are known. Each kind of resource's (billed) prompt cache is created
+        # on its first call, so only the kinds this run meets get one; the course prompt's now.
+        resource_providers = resource_extraction.resource_providers(settings)
+        resource_llm = LLMClient(resource_providers[VIDEO], concurrency, settings.retry)
         course_llm = LLMClient(
             GeminiProvider(settings, course_extraction.COURSE_PROMPTS.COURSE_METADATA_SYSTEM_PROMPT),
             concurrency,
@@ -358,6 +368,7 @@ async def run_pipeline(
             course_resources,
             concurrency=concurrency,
             redo_done=not skip_done,
+            resource_providers=resource_providers,
         )
         summary = await pipeline.run(course_ids, parallel_courses)
 

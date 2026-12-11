@@ -1,10 +1,12 @@
 """Output schema for resource-level metadata.
 
-Field names, order and allowed values mirror Section 5 of
-RESOURCE_METADATA_SYSTEM_PROMPT in src/prompts.py. Keep the two in sync.
+Field names, order and allowed values mirror Section 5 of the resource system prompts in the
+prompt module that RESOURCE_PROMPT_VERSION (src/config.py) names: both
+RESOURCE_METADATA_SYSTEM_PROMPT_VIDEO and _PDF in src/prompts_v4.py. Keep them in sync (tests check
+the example in each prompt against this schema).
 
-Resources with no usable transcript should be skipped before calling the model,
-so the schema has no "error" shape.
+Resources with no usable input (no transcript and no readable PDF text) should be skipped before
+calling the model, so the schema has no "error" shape.
 """
 
 from typing import Annotated, Literal
