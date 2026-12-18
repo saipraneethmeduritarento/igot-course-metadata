@@ -43,11 +43,11 @@ from src.config import DEFAULT_MODEL_ENV_VAR, INPUT_DIR, load_db_dsn, load_llm_s
 from src.course_metadata import extraction as course_extraction
 from src.course_metadata.extraction import CourseSkippedError
 from src.llm import GeminiProvider, LLMClient, LLMProvider, QuotaExhaustedError, describe
-from src.prompt_versions import KINDS, VIDEO
+from src.prompts.prompt_versions import KINDS, VIDEO
 from src.reference_data import load_designation_names
 from src.resource_metadata import extraction as resource_extraction
 from src.runner import RunSummary, log_summary, positive_int, write_retry_file
-from src.utils.combine_transcripts import MIME_TYPE_OF_LABEL
+from src.utils.preparing_the_transcription_data import MIME_TYPE_OF_LABEL
 
 logger = logging.getLogger(__name__)
 
@@ -305,13 +305,17 @@ async def run_pipeline(
     parallel_courses: int = DEFAULT_PARALLEL_COURSES,
     limit: int | None = None,
     model_env_var: str = DEFAULT_MODEL_ENV_VAR,
+    resource_label: str | None = None,
 ) -> RunSummary:
     """Extract resources and roll up courses, course by course, as `courses_csv` lists them.
 
     Processes the CSV's courses (only `requested_ids` of them, if given) that have no roll-up yet
     from this model and these prompt versions (all of them, with every resource extracted again,
     when skip_done=False). `limit` caps how many courses are processed; `concurrency` (default
-    MAX_CONCURRENCY) how many model calls run at once.
+    MAX_CONCURRENCY) how many model calls run at once. `resource_label` replaces the resource
+    prompt version as the label the resource rows are saved under (prompt_version) and the roll-ups
+    (resource_prompt_version): a run under its own label extracts its resources again and keeps its
+    rows apart from the others; the prompts used are the same.
     """
     course_resources = read_course_resources(courses_csv)
     course_ids = choose_courses(course_resources, requested_ids)
@@ -319,7 +323,7 @@ async def run_pipeline(
     concurrency = concurrency or settings.max_concurrency
     resource_run = {
         "model_used": settings.model,
-        "prompt_version": resource_extraction.RESOURCE_PROMPTS.PROMPT_VERSION,
+        "prompt_version": resource_label or resource_extraction.RESOURCE_PROMPTS.PROMPT_VERSION,
     }
     course_run = {
         "model_used": settings.model,
@@ -433,6 +437,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_MODEL_ENV_VAR,
         help=f"the .env variable that names the model (default {DEFAULT_MODEL_ENV_VAR})",
     )
+    parser.add_argument(
+        "--resource-label",
+        help="save the resource rows (prompt_version) and the roll-ups (resource_prompt_version) "
+        "under this label instead of the resource prompt version; the prompts are the same",
+    )
     return parser
 
 
@@ -462,6 +471,7 @@ def main(argv: list[str] | None = None) -> int:
             parallel_courses=args.parallel_courses,
             limit=args.limit,
             model_env_var=args.model_env,
+            resource_label=args.resource_label,
         )
     )
     return summary.exit_code

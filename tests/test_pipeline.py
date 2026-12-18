@@ -244,7 +244,7 @@ def test_main_passes_the_options_on_and_returns_the_exit_code(monkeypatch, tmp_p
 
     monkeypatch.setattr(pipeline_module, "run_pipeline", fake_run)
     csv_path = tmp_path / "c.csv"
-    argv = ["--csv", str(csv_path), "--ids", "a,b", "--concurrency", "8", "--parallel-courses", "2", "--limit", "1", "--force"]
+    argv = ["--csv", str(csv_path), "--ids", "a,b", "--concurrency", "8", "--parallel-courses", "2", "--limit", "1", "--force", "--resource-label", "pending_courses"]
 
     assert main(argv) == 1
     assert calls == [
@@ -257,6 +257,7 @@ def test_main_passes_the_options_on_and_returns_the_exit_code(monkeypatch, tmp_p
                 "parallel_courses": 2,
                 "limit": 1,
                 "model_env_var": "GEMINI_PRO_MODEL_NAME",
+                "resource_label": "pending_courses",
             },
         )
     ]

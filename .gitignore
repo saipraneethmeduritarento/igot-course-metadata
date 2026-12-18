@@ -5,6 +5,13 @@ __pycache__/
 *.pyc
 .venv/
 *.egg-info/
-data/input/
-data/output/
+# Data is not committed, except the reference files the prompts are built from. (Git cannot
+# re-include a file inside an ignored folder, hence data/* and data/input/* rather than data/.)
+data/*
+!data/input/
+data/input/*
+!data/input/KCM_competency.json
+!data/input/sgos_sectors.json
 logs/
+
+.vscode/

@@ -1,7 +1,7 @@
 """Prompts for resource-level metadata extraction and the course-level roll-up (v4).
 
 v4 has two resource prompts, so that videos and PDF documents can be changed separately, and one
-course prompt. Code picks the resource prompt per resource (src/prompt_versions.py: system_prompt):
+course prompt. Code picks the resource prompt per resource (src/prompts/prompt_versions.py: system_prompt):
 - RESOURCE_METADATA_SYSTEM_PROMPT_VIDEO: a resource with a video or audio transcript. Word for
   word the v3.1 resource prompt, so videos are processed as in v3.1 until it is changed here.
 - RESOURCE_METADATA_SYSTEM_PROMPT_PDF: a resource with only PDF text. Its text arrives in

@@ -1,14 +1,19 @@
-"""The v4 prompts: a VIDEO resource prompt identical to v3.1, a PDF resource prompt that says the same
-as the code that feeds it about the PDF input, and one course prompt for videos and/or PDFs."""
+"""The v4_1 prompts, which every pipeline uses: a VIDEO resource prompt that is v3.1 with one rule
+changed, a PDF resource prompt that says the same as the code that feeds it about the PDF input, and
+one course prompt for videos and/or PDFs. (The external-course prompt is tested in
+test_external_course_metadata_extraction.py.)"""
 
 import json
 import re
 
 import pytest
 
-from src import prompts_v3_1, prompts_v4
+from src.prompts import prompts_v4_1
+from src.prompts.previous_iterations import prompts_v3_1
+from src.config import COURSE_PROMPT_VERSION, RESOURCE_PROMPT_VERSION
+from src.course_metadata import extraction as course_extraction
 from src.course_metadata.schema import CourseTextMetadata
-from src.prompt_versions import (
+from src.prompts.prompt_versions import (
     KINDS,
     PDF,
     RESOURCE_SYSTEM_PROMPT,
@@ -16,40 +21,56 @@ from src.prompt_versions import (
     prompts_for,
     system_prompt,
 )
+from src.resource_metadata import extraction as resource_extraction
 from src.resource_metadata.extraction import PDF_ORDER
 from src.resource_metadata.schema import ResourceMetadata
-from src.utils.pdf_text import EXTRACTIONS, POOR, USABLE_READABILITIES
+from src.utils.preparing_the_transcription_data import EXTRACTIONS, POOR, USABLE_READABILITIES
 
-RESOURCE_VIDEO = prompts_v4.RESOURCE_METADATA_SYSTEM_PROMPT_VIDEO
-RESOURCE_PDF = prompts_v4.RESOURCE_METADATA_SYSTEM_PROMPT_PDF
-COURSE = prompts_v4.COURSE_METADATA_SYSTEM_PROMPT
+RESOURCE_VIDEO = prompts_v4_1.RESOURCE_METADATA_SYSTEM_PROMPT_VIDEO
+RESOURCE_PDF = prompts_v4_1.RESOURCE_METADATA_SYSTEM_PROMPT_PDF
+COURSE = prompts_v4_1.COURSE_METADATA_SYSTEM_PROMPT
 
 
 def example(prompt):
     return re.search(r"```json\n(.*?)\n```", prompt, re.S).group(1)
 
 
-def test_v4_is_registered_under_its_own_version():
-    assert prompts_v4.PROMPT_VERSION == "v4"
-    assert prompts_for("v4") is prompts_v4
+def test_v4_1_is_registered_under_its_own_version():
+    assert prompts_v4_1.PROMPT_VERSION == "v4_1"
+    assert prompts_for("v4_1") is prompts_v4_1
 
 
-def test_v4_has_one_resource_prompt_per_kind_and_no_shared_one():
-    assert not hasattr(prompts_v4, RESOURCE_SYSTEM_PROMPT)
-    assert system_prompt(prompts_v4, RESOURCE_SYSTEM_PROMPT, VIDEO) is RESOURCE_VIDEO
-    assert system_prompt(prompts_v4, RESOURCE_SYSTEM_PROMPT, PDF) is RESOURCE_PDF
+def test_the_resource_and_course_pipelines_use_v4_1():
+    assert RESOURCE_PROMPT_VERSION == COURSE_PROMPT_VERSION == "v4_1"
+    assert resource_extraction.RESOURCE_PROMPTS is prompts_v4_1
+    assert course_extraction.COURSE_PROMPTS is prompts_v4_1
+    assert resource_extraction.METADATA_TABLE == "resource_metadata_v4_1"
+    assert course_extraction.ROLLUP_TABLE == "course_metadata_rollup_v4_1"
 
 
-def test_v4_has_a_single_course_prompt():
-    assert not hasattr(prompts_v4, "COURSE_METADATA_SYSTEM_PROMPT_VIDEO")
-    assert not hasattr(prompts_v4, "COURSE_METADATA_SYSTEM_PROMPT_PDF")
+def test_v4_1_has_one_resource_prompt_per_kind_and_no_shared_one():
+    assert not hasattr(prompts_v4_1, RESOURCE_SYSTEM_PROMPT)
+    assert system_prompt(prompts_v4_1, RESOURCE_SYSTEM_PROMPT, VIDEO) is RESOURCE_VIDEO
+    assert system_prompt(prompts_v4_1, RESOURCE_SYSTEM_PROMPT, PDF) is RESOURCE_PDF
 
 
-# --- VIDEO: videos are processed exactly as in v3.1 --------------------------------------------
+def test_v4_1_has_a_single_course_prompt():
+    assert not hasattr(prompts_v4_1, "COURSE_METADATA_SYSTEM_PROMPT_VIDEO")
+    assert not hasattr(prompts_v4_1, "COURSE_METADATA_SYSTEM_PROMPT_PDF")
 
 
-def test_the_video_prompt_is_word_for_word_the_v3_1_prompt():
-    assert RESOURCE_VIDEO == prompts_v3_1.RESOURCE_METADATA_SYSTEM_PROMPT
+# --- VIDEO: videos are processed as in v3.1, but for the proficiency level ---------------------
+
+
+def test_the_video_prompt_differs_from_v3_1_only_in_the_proficiency_level_rule():
+    old_lines = prompts_v3_1.RESOURCE_METADATA_SYSTEM_PROMPT.splitlines()
+    new_lines = RESOURCE_VIDEO.splitlines()
+    assert len(old_lines) == len(new_lines)
+    changed = [new for old, new in zip(old_lines, new_lines, strict=True) if old != new]
+    assert len(changed) == 1
+    assert changed[0].startswith("1. Behavioural or Functional:")
+    assert "defined in KCM catalogue" in changed[0]
+    assert "include the label in the 'rationale'" in changed[0]
 
 
 def test_the_video_prompt_knows_nothing_about_pdfs():
@@ -87,8 +108,8 @@ def test_the_course_prompt_has_no_placeholders():
 
 
 def test_user_prompts_are_filled_the_same_way_as_in_v3_1():
-    assert prompts_v4.RESOURCE_METADATA_USER_PROMPT == prompts_v3_1.RESOURCE_METADATA_USER_PROMPT
-    assert prompts_v4.COURSE_METADATA_USER_PROMPT == prompts_v3_1.COURSE_METADATA_USER_PROMPT
+    assert prompts_v4_1.RESOURCE_METADATA_USER_PROMPT == prompts_v3_1.RESOURCE_METADATA_USER_PROMPT
+    assert prompts_v4_1.COURSE_METADATA_USER_PROMPT == prompts_v3_1.COURSE_METADATA_USER_PROMPT
 
 
 # --- PDF ------------------------------------------------------------------------------------------
@@ -144,4 +165,4 @@ def test_an_older_module_uses_its_single_prompt_for_every_kind(kind):
 
 def test_an_unknown_kind_is_refused():
     with pytest.raises(ValueError, match="Unknown kind"):
-        system_prompt(prompts_v4, RESOURCE_SYSTEM_PROMPT, "audio")
+        system_prompt(prompts_v4_1, RESOURCE_SYSTEM_PROMPT, "audio")

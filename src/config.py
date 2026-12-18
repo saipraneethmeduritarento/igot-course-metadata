@@ -63,18 +63,18 @@ PDF_CHARS_PER_WORD = 6  # a word and the space after it, in OCR text
 PDF_MIN_SECONDS = 60
 PDF_MAX_SECONDS = 1200
 
-# Which prompt module each pipeline uses: "v1" (src/prompts.py), "v2" (src/prompts_v2.py),
-# "v3" (src/prompts_v3.py), "v3.1" (src/prompts_v3_1.py) or "v4" (src/prompts_v4.py: adds PDF
-# input). Each version also names its table:
-# resource_metadata_<RESOURCE_PROMPT_VERSION> and course_metadata_rollup_<COURSE_PROMPT_VERSION>,
-# with "." written as "_" (so v3.1 writes resource_metadata_v3_1 and course_metadata_rollup_v3_1;
-# the older tables are kept).
+# Which prompt module each pipeline uses: "v4_1" (src/prompts/prompts_v4_1.py: v4 plus the
+# external-course prompt; the version used for new runs), or an earlier one from
+# src/prompts/previous_iterations/: "v1", "v2", "v3", "v3.1" or "v4" (adds PDF input). Each
+# version also names its table: resource_metadata_<RESOURCE_PROMPT_VERSION> and
+# course_metadata_rollup_<COURSE_PROMPT_VERSION>, with "." written as "_" (so v3.1 writes
+# resource_metadata_v3_1 and course_metadata_rollup_v3_1; the older tables are kept).
 # Resource extraction: stored in resource_metadata_<version>.prompt_version, next to `model_used`.
-RESOURCE_PROMPT_VERSION = "v4"
+RESOURCE_PROMPT_VERSION = "v4_1"
 # Course roll-up: stored in course_metadata_rollup_<version>.prompt_version. The roll-up reads the
 # resource rows of RESOURCE_PROMPT_VERSION and of the same model, and stores that version in
 # course_metadata_rollup_<version>.resource_prompt_version.
-COURSE_PROMPT_VERSION = "v4"
+COURSE_PROMPT_VERSION = "v4_1"
 
 
 @dataclass(frozen=True)

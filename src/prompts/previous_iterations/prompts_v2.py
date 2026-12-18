@@ -1,6 +1,6 @@
 """Prompts for resource-level metadata extraction and the course-level roll-up (v2).
 
-Changes from prompts.py (v1), to make the role-targeting fields match FRAC designations
+Changes from prompts_v1.py (v1), to make the role-targeting fields match FRAC designations
 (role_responsibilities, activities, competencies):
 - `responsibilities_addressed` / `activities_enabled` are written in the voice of a government job
   description (FRAC style), cover every staff level the content trains, state general skills as the

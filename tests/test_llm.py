@@ -11,7 +11,7 @@ from pydantic import BaseModel
 from src import llm as llm_module
 from src.config import RESOURCE_PROMPT_VERSION, RetryPolicy
 from src.llm import GeminiProvider, InvalidResponseError, LazyProvider, LLMClient, QuotaExhaustedError
-from src.prompt_versions import KINDS, RESOURCE_SYSTEM_PROMPT, prompts_for, system_prompt
+from src.prompts.prompt_versions import KINDS, RESOURCE_SYSTEM_PROMPT, prompts_for, system_prompt
 from src.resource_metadata.schema import ResourceMetadata
 
 # The resource prompts the code uses (the version named in src/config.py), one per kind.

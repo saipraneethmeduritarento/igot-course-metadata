@@ -2,7 +2,7 @@
 
 Field names, order and allowed values mirror Section 5 of the resource system prompts in the
 prompt module that RESOURCE_PROMPT_VERSION (src/config.py) names: both
-RESOURCE_METADATA_SYSTEM_PROMPT_VIDEO and _PDF in src/prompts_v4.py. Keep them in sync (tests check
+RESOURCE_METADATA_SYSTEM_PROMPT_VIDEO and _PDF in src/prompts/prompts_v4_1.py. Keep them in sync (tests check
 the example in each prompt against this schema).
 
 Resources with no usable input (no transcript and no readable PDF text) should be skipped before

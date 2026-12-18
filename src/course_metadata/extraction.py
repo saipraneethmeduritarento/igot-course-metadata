@@ -72,7 +72,7 @@ from src.course_metadata.schema import (
     CourseTextMetadata,
 )
 from src.llm import GeminiProvider, LLMClient
-from src.prompt_versions import prompts_for
+from src.prompts.prompt_versions import prompts_for
 from src.resource_metadata.extraction import HAS_INPUT_SQL
 from src.resource_metadata.extraction import METADATA_COLUMNS as RESOURCE_COLUMNS
 from src.resource_metadata.extraction import METADATA_TABLE as RESOURCE_METADATA_TABLE
@@ -121,6 +121,14 @@ ROLLUP_TABLE = f"course_metadata_rollup_{COURSE_PROMPT_VERSION.replace('.', '_')
 RUN_COLUMNS = ["model_used", "prompt_version", "resource_prompt_version"]
 # `model_used`, `prompt_version` and `resource_prompt_version` of a run.
 RunInfo = dict[str, str]
+
+# Where a roll-up row's input came from, in its `source` column (the last one):
+# - "transcriptions": the course was rolled up from its resources' metadata (transcripts or PDF
+#   text), by this module.
+# - "metadata_api": the course had no usable resources, so its catalogue metadata (content API or
+#   partner catalogue) went straight to the course prompt (src/external_course_metadata).
+SOURCE_TRANSCRIPTIONS = "transcriptions"
+SOURCE_METADATA_API = "metadata_api"
 
 # --- Fields and columns -----------------------------------------------------------------------
 
@@ -178,6 +186,7 @@ CREATE_TABLE_SQL = sql.SQL(
         language                TEXT,
         list_of_languages       JSONB NOT NULL,
         {metadata_columns},
+        source                  TEXT NOT NULL,
         PRIMARY KEY (course_id, model_used, prompt_version, resource_prompt_version)
     )
     """
@@ -190,6 +199,25 @@ CREATE_TABLE_SQL = sql.SQL(
         for column in COURSE_COLUMNS
     )
 )
+
+
+
+
+def add_source_column_sql(table: str) -> list[sql.Composed]:
+    """Add the `source` column to a roll-up table made before it existed, and fill it in.
+
+    Safe to run every time. A row without resource ids came from the metadata API (a rolled-up
+    course always has at least one resource); every other row was rolled up from transcriptions.
+    """
+    identifier = sql.Identifier(table)
+    return [
+        sql.SQL("ALTER TABLE public.{} ADD COLUMN IF NOT EXISTS source TEXT").format(identifier),
+        sql.SQL(
+            "UPDATE public.{} SET source = CASE WHEN resource_ids = '[]'::jsonb "
+            "THEN {} ELSE {} END WHERE source IS NULL"
+        ).format(identifier, sql.Literal(SOURCE_METADATA_API), sql.Literal(SOURCE_TRANSCRIPTIONS)),
+        sql.SQL("ALTER TABLE public.{} ALTER COLUMN source SET NOT NULL").format(identifier),
+    ]
 
 
 class CourseSkippedError(Exception):
@@ -221,9 +249,12 @@ class RankedGroup(NamedTuple):
 
 
 def create_rollup_table(connection: Connection) -> None:
-    """Create public.course_metadata_rollup_<version> if it does not exist."""
+    """Create public.course_metadata_rollup_<version> if it does not exist, and give an older one
+    the `source` column."""
     with connection, connection.cursor() as cursor:
         cursor.execute(CREATE_TABLE_SQL)
+        for statement in add_source_column_sql(ROLLUP_TABLE):
+            cursor.execute(statement)
 
 
 def resource_metadata_join_parameters(run_info: RunInfo) -> tuple[str, str]:
@@ -972,12 +1003,14 @@ def build_rollup_row(
     """The course_metadata_rollup_<version> row as JSON-ready values, keyed by column, in column order.
 
     run_info: the RUN_COLUMNS of this run (model, course and resource prompt versions).
+    `source` is always SOURCE_TRANSCRIPTIONS: the course was rolled up from its resources.
     """
     return {
         "course_id": metadata.course_id,
         **{column: run_info[column] for column in RUN_COLUMNS},
         **resource_info,
         **metadata.model_dump(mode="json", exclude={"course_id"}),
+        "source": SOURCE_TRANSCRIPTIONS,
     }
 
 

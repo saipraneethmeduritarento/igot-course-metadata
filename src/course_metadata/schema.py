@@ -10,7 +10,7 @@ The `model_used`, `prompt_version`, `resource_ids`, `language` and `list_of_lang
 course_metadata_rollup_<version> are added by code, so they are not part of this schema.
 
 CourseTextMetadata mirrors Section 4 of COURSE_METADATA_SYSTEM_PROMPT in the prompt module that
-COURSE_PROMPT_VERSION (src/config.py) names, e.g. src/prompts_v4.py. Keep the two in sync (tests
+COURSE_PROMPT_VERSION (src/config.py) names, e.g. src/prompts/prompts_v4_1.py. Keep the two in sync (tests
 check the example in the prompt against this schema).
 """
 

@@ -1,7 +1,6 @@
 import io
 import json
 import urllib.error
-from pathlib import Path
 
 import pytest
 
@@ -15,7 +14,6 @@ from src.course_metadata.course_structure import (
     sort_resources_by_order,
 )
 
-FIXTURE = Path(__file__).parent / "fixtures" / "learning_pathway_content.json"
 SETTINGS = ApiSettings(base_url="https://api.example", authorization="Bearer t", timeout_seconds=5)
 
 
@@ -66,9 +64,8 @@ def test_a_repeated_identifier_keeps_its_first_position():
     assert ordered_resource_ids(content) == ["a", "b"]
 
 
-def test_learning_pathway_is_ordered_by_milestone_then_course_then_child():
-    content = json.loads(FIXTURE.read_text(encoding="utf-8"))
-    assert ordered_resource_ids(content) == [
+def test_learning_pathway_is_ordered_by_milestone_then_course_then_child(learning_pathway_content):
+    assert ordered_resource_ids(learning_pathway_content) == [
         "do_114473124676968448114",
         "do_114473125568528384115",
         "do_1144731276433653761102",
@@ -196,3 +193,45 @@ def test_a_refusal_is_not_retried(code, tmp_path, monkeypatch):
         fetch_course_tree("do_1", SETTINGS, tmp_path)
     assert len(calls) == 1
     assert sleeps == []
+
+
+# --- Moderated courses: the read API leaves out the tree -----------------------------------------
+
+READ_URL = "https://api.example/api/extended/content/v1/read/do_1_rc"
+HIERARCHY_URL = "https://api.example/api/private/content/v3/hierarchy/do_1_rc?mode=edit"
+NO_TREE = {"children": None, "childNodes": ["a", "b"]}
+
+
+def test_a_course_without_its_tree_is_fetched_from_the_hierarchy_api(tmp_path, monkeypatch):
+    tree = {"status": "Live", "children": [leaf("a", 1)]}
+    calls, _ = count_calls(monkeypatch, [api_body(NO_TREE), api_body(tree)])
+
+    assert fetch_course_tree("do_1_rc", SETTINGS, tmp_path) == tree
+    assert calls == [READ_URL, HIERARCHY_URL]
+    assert fetch_course_tree("do_1_rc", SETTINGS, tmp_path) == tree  # now served from the cache
+    assert len(calls) == 2
+
+
+def test_a_cached_course_without_its_tree_is_fetched_again(tmp_path, monkeypatch):
+    (tmp_path / "do_1_rc.json").write_text(json.dumps(NO_TREE), encoding="utf-8")
+    tree = {"children": [leaf("a", 1)]}
+    calls, _ = count_calls(monkeypatch, [api_body(NO_TREE), api_body(tree)])
+
+    assert fetch_course_tree("do_1_rc", SETTINGS, tmp_path) == tree
+    assert calls == [READ_URL, HIERARCHY_URL]
+
+
+def test_the_read_content_is_kept_if_the_hierarchy_api_fails(tmp_path, monkeypatch):
+    calls, _ = count_calls(monkeypatch, [api_body(NO_TREE), http_error(404)])
+    assert fetch_course_tree("do_1_rc", SETTINGS, tmp_path) == NO_TREE
+    assert calls == [READ_URL, HIERARCHY_URL]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [{"children": []}, {"children": [leaf("a", 1)], "childNodes": ["a"]}, {"milestones_v1": [{}], "childNodes": ["x"]}],
+)
+def test_a_course_with_its_tree_or_without_content_is_not_fetched_again(content, tmp_path, monkeypatch):
+    calls, _ = count_calls(monkeypatch, [api_body(content)])
+    assert fetch_course_tree("do_1", SETTINGS, tmp_path) == content
+    assert len(calls) == 1

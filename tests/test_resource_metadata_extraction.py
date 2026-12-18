@@ -2,7 +2,7 @@ import re
 
 import pytest
 
-from src.prompt_versions import PDF, RESOURCE_SYSTEM_PROMPT, VIDEO, system_prompt
+from src.prompts.prompt_versions import PDF, RESOURCE_SYSTEM_PROMPT, VIDEO, system_prompt
 from src.resource_metadata.extraction import (
     RESOURCE_PROMPTS,
     ResourcePrompt,
@@ -14,7 +14,7 @@ from src.resource_metadata.extraction import (
     save_metadata_file,
 )
 from src.resource_metadata.schema import Designation, ResourceMetadata
-from tests.sql_text import sql_text
+from tests.conftest import sql_text
 
 # The example JSON of the video prompt the code uses (the version named in src/config.py).
 PROMPT_EXAMPLE = re.search(

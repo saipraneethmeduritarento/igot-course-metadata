@@ -12,10 +12,12 @@ a single COURSE_METADATA_SYSTEM_PROMPT.
 
 from types import ModuleType
 
-from src import prompts, prompts_v2, prompts_v3, prompts_v3_1, prompts_v4
+from src.prompts import prompts_v4_1
+from src.prompts.previous_iterations import prompts_v1, prompts_v2, prompts_v3, prompts_v3_1, prompts_v4
 
 PROMPT_MODULES: dict[str, ModuleType] = {
-    module.PROMPT_VERSION: module for module in (prompts, prompts_v2, prompts_v3, prompts_v3_1, prompts_v4)
+    module.PROMPT_VERSION: module
+    for module in (prompts_v1, prompts_v2, prompts_v3, prompts_v3_1, prompts_v4, prompts_v4_1)
 }
 
 # The kinds of resource that have their own system prompt. A resource is VIDEO when it has a video

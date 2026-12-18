@@ -36,7 +36,7 @@ from src.config import (
     load_llm_settings,
 )
 from src.llm import GeminiProvider, LazyProvider, LLMClient, LLMProvider
-from src.prompt_versions import KINDS, PDF, RESOURCE_SYSTEM_PROMPT, VIDEO, prompts_for, system_prompt
+from src.prompts.prompt_versions import KINDS, PDF, RESOURCE_SYSTEM_PROMPT, VIDEO, prompts_for, system_prompt
 from src.reference_data import load_designation_names, load_designations, load_kcm_catalogue, load_sgos_tree
 from src.resource_metadata.schema import Designation, ResourceMetadata
 from src.runner import (
@@ -48,7 +48,7 @@ from src.runner import (
     selected_ids,
     write_retry_file,
 )
-from src.utils.pdf_text import EXTRACTIONS, UNREADABLE, USABLE_READABILITIES, clean_pdf_text
+from src.utils.preparing_the_transcription_data import EXTRACTIONS, UNREADABLE, USABLE_READABILITIES, clean_pdf_text
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +80,7 @@ Providers = dict[str, LLMProvider]
 class ResourcePrompt(NamedTuple):
     """The user prompt of a resource, and the kind of system prompt it goes with."""
 
-    kind: str  # VIDEO or PDF (src/prompt_versions.py)
+    kind: str  # VIDEO or PDF (src/prompts/prompt_versions.py)
     text: str
 
 

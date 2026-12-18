@@ -8,6 +8,11 @@ model. Without it the resources come in `resource_id` order, which is arbitrary.
 
 A normal course has `children` at the top. A Learning Pathway has `milestones_v1`, each milestone
 with `courses`, each course with its own `children`.
+
+A moderated course (id ending in `_rc`) comes back from the read API without its tree, so it is
+fetched again from the private hierarchy API:
+
+    GET {KARMAYOGI_BASE_URL}/api/private/content/v3/hierarchy/<course_id>?mode=edit
 """
 
 import json
@@ -25,6 +30,9 @@ logger = logging.getLogger(__name__)
 
 COLLECTION_MIME_TYPE = "application/vnd.ekstep.content-collection"
 READ_PATH = "/api/extended/content/v1/read/{course_id}"
+# For a course the read API returns without its tree (a moderated course, id ending in `_rc`).
+# Only mode=edit answers for those (without it: 404); it returns the Live course with its tree.
+HIERARCHY_PATH = "/api/private/content/v3/hierarchy/{course_id}?mode=edit"
 
 # A failed request is tried MAX_ATTEMPTS times in all, waiting 1s, then 2s, between attempts. Only
 # a failure that can go away is retried: a timeout, a network error, an unreadable body, or one of
@@ -118,11 +126,18 @@ def fetch_course_tree(
     cache_path = cache_dir / f"{course_id}.json"
     if cache_path.exists():
         try:
-            return json.loads(cache_path.read_text(encoding="utf-8"))
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             logger.warning("Ignoring unreadable cache %s, fetching again", cache_path)
+        else:
+            if not lacks_tree(cached):
+                return cached
+            # Cached before the hierarchy fallback existed (or while it failed): try again.
 
-    content = _request_course_content(course_id, settings or load_api_settings())
+    settings = settings or load_api_settings()
+    content = _request_course_content(course_id, settings, READ_PATH)
+    if lacks_tree(content):
+        content = _fetch_hierarchy(course_id, settings, content)
 
     cache_dir.mkdir(parents=True, exist_ok=True)
     tmp_path = cache_path.with_suffix(".json.tmp")
@@ -131,9 +146,33 @@ def fetch_course_tree(
     return content
 
 
-def _request_course_content(course_id: str, settings: ApiSettings) -> Node:
+def lacks_tree(content: Node) -> bool:
+    """True if the read API left out the tree of a course that has content.
+
+    A moderated course (id ending in `_rc`) comes back with `children: null` and only a flat
+    `childNodes` list, which has no order and does not say which ids are modules.
+    """
+    return bool(content.get("childNodes")) and not content.get("children") and not content.get(
+        "milestones_v1"
+    )
+
+
+def _fetch_hierarchy(course_id: str, settings: ApiSettings, read_content: Node) -> Node:
+    """The course from HIERARCHY_PATH, which has the tree; `read_content` if it has none either."""
+    try:
+        content = _request_course_content(course_id, settings, HIERARCHY_PATH)
+    except CourseStructureError as error:
+        logger.warning("No tree for %s from the hierarchy API either: %s", course_id, error)
+        return read_content
+    if not content.get("children"):
+        logger.warning("No tree for %s from the hierarchy API either", course_id)
+        return read_content
+    return content
+
+
+def _request_course_content(course_id: str, settings: ApiSettings, path: str) -> Node:
     request = urllib.request.Request(
-        settings.base_url + READ_PATH.format(course_id=course_id),
+        settings.base_url + path.format(course_id=course_id),
         headers={"Accept": "application/json", "Authorization": settings.authorization},
     )
     for attempt in range(1, MAX_ATTEMPTS + 1):

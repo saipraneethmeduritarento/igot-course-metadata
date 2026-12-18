@@ -14,6 +14,7 @@ from src.course_metadata.extraction import (
     TEXT_FIELDS,
     build_course_metadata,
     build_keywords,
+    add_source_column_sql,
     build_rollup_row,
     build_user_prompt,
     collect_languages,
@@ -25,9 +26,9 @@ from src.course_metadata.extraction import (
     rollup_file_path,
 )
 from src.course_metadata.schema import CourseMetadata, CourseTextMetadata
-from src.prompt_versions import PROMPT_MODULES, prompts_for
+from src.prompts.prompt_versions import PROMPT_MODULES, prompts_for
 from src.resource_metadata.schema import Keyword
-from tests.sql_text import sql_text
+from tests.conftest import sql_text
 
 # The example JSON of the prompt the code uses (the version named in src/config.py).
 PROMPT_EXAMPLE = re.search(
@@ -514,7 +515,9 @@ def test_rollup_row_starts_with_the_key_columns_model_and_prompt_versions():
     row = build_rollup_row(collect_resource_info(resources), metadata, RUN_INFO)
     assert list(row)[:5] == ["course_id", "model_used", "prompt_version", "resource_prompt_version", "resource_ids"]
     assert (row["model_used"], row["prompt_version"], row["resource_prompt_version"]) == ("gemini-test", "v9", "v8")
-    assert list(row)[7:] == COURSE_COLUMNS
+    assert list(row)[7:-1] == COURSE_COLUMNS
+    assert list(row)[-1] == "source"
+    assert row["source"] == "transcriptions"
 
 
 def test_rollup_file_is_kept_per_model_and_prompt_versions():
@@ -526,10 +529,21 @@ def test_create_table_has_the_run_columns_in_its_primary_key():
     text = repr(CREATE_TABLE_SQL)  # a psycopg2 Composed; its repr holds the literal SQL parts
     assert f"course_metadata_rollup_{COURSE_PROMPT_VERSION.replace('.', '_')}" in text
     assert "PRIMARY KEY (course_id, model_used, prompt_version, resource_prompt_version)" in text
+    assert "source                  TEXT NOT NULL" in text
+
+
+def test_an_older_table_gets_the_source_column_filled_in_from_its_resource_ids():
+    statements = [sql_text(statement) for statement in add_source_column_sql("course_metadata_rollup_v4")]
+    assert statements[0] == "ALTER TABLE public.course_metadata_rollup_v4 ADD COLUMN IF NOT EXISTS source TEXT"
+    assert statements[1] == (
+        "UPDATE public.course_metadata_rollup_v4 SET source = CASE WHEN resource_ids = '[]'::jsonb "
+        "THEN 'metadata_api' ELSE 'transcriptions' END WHERE source IS NULL"
+    )
+    assert statements[2] == "ALTER TABLE public.course_metadata_rollup_v4 ALTER COLUMN source SET NOT NULL"
 
 
 def test_every_prompt_module_has_its_own_version_and_the_configured_one_is_used():
-    assert set(PROMPT_MODULES) == {"v1", "v2", "v3", "v3.1", "v4"}
+    assert set(PROMPT_MODULES) == {"v1", "v2", "v3", "v3.1", "v4", "v4_1"}
     assert COURSE_PROMPTS is prompts_for(COURSE_PROMPT_VERSION)
     with pytest.raises(ValueError, match="Unknown prompt version 'v0'"):
         prompts_for("v0")
